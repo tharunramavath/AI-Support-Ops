@@ -1,0 +1,34 @@
+# ─── Exclude secrets & local state from Docker build context ──────────────
+# CRITICAL: if `.env` were copied into the image, credentials would be baked
+# into the layer. Compose injects env vars at runtime instead.
+.env
+.env.*
+
+# ─── Local data / runtime state ────────────────────────────────────────────
+data/
+*.db
+*.sqlite3
+chroma/
+
+# ─── Source control & CI ───────────────────────────────────────────────────
+.git/
+.github/
+.gitignore
+
+# ─── Python caches & tooling ───────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+*.egg-info/
+
+# ─── Tests / dev-only (kept out to shrink the image) ──────────────────────
+tests/
+venv/
+.venv/
+
+# ─── OS junk ───────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db

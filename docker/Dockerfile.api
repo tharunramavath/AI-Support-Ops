@@ -1,0 +1,51 @@
+# ────────────────────────────────────────────────────────────────────────────
+# FastAPI backend image
+#
+# Build:  docker build -f docker/Dockerfile.api -t ai-support-ops-api .
+# Run:    docker compose up -d api   (or `make up`)
+#
+# Notes:
+#   * The sentence-transformers embedding model is pre-downloaded at build time
+#     so containers start without a first-request download stall.
+#   * The model cache is kept under /app (HF_HOME) so it is owned by the
+#     non-root `appuser` at runtime.
+#   * Runs as a non-root user for defence in depth.
+#   * `.dockerignore` excludes `.env`, `data/`, and `tests/` from the build
+#     context so secrets never land in the image layers.
+# ────────────────────────────────────────────────────────────────────────────
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# System dependencies for sentence-transformers, PDF parsing, and psycopg2.
+RUN apt-get update && apt-get install -y \
+    gcc \
+    g++ \
+    curl \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python dependencies first (layer stays cached when only source
+# changes between rebuilds).
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Pre-download the embedding model so it's baked into the image. HF_HOME is
+# pointed under /app so the cache survives the non-root switch at runtime.
+ENV HF_HOME=/app/.cache/huggingface
+RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+
+# Copy application code (secrets excluded via .dockerignore).
+COPY . .
+
+# Create data directory (SQLite lives here) and a non-root runtime user.
+RUN mkdir -p /app/data /app/config \
+    && useradd -m -u 1001 appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
+
+EXPOSE 8080
+
+# Two workers gives a good balance of throughput vs. SQLite contention.
+CMD ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "2", "--loop", "asyncio"]

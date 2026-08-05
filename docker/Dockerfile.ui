@@ -1,0 +1,36 @@
+# ────────────────────────────────────────────────────────────────────────────
+# Streamlit UI image
+#
+# Build:  docker build -f docker/Dockerfile.ui -t ai-support-ops-ui .
+# Run:    docker compose up -d streamlit   (or `make up`)
+#
+# Notes:
+#   * Only UI runtime packages are installed — keep this image small.
+#   * `API_BASE` must point at the FastAPI service (set in docker-compose).
+#   * Runs as a non-root user.
+# ────────────────────────────────────────────────────────────────────────────
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y curl && rm -rf /var/lib/apt/lists/*
+
+# Install only UI requirements.
+RUN pip install --no-cache-dir \
+    streamlit>=1.39.0 \
+    plotly>=5.24.0 \
+    pandas>=2.2.0 \
+    requests>=2.32.0
+
+# Copy the UI source (tests & other packages excluded via .dockerignore).
+COPY ui/ ./ui/
+
+# Non-root runtime user.
+RUN useradd -m -u 1001 appuser \
+    && chown -R appuser:appuser /app
+
+USER appuser
+
+EXPOSE 8501
+
+CMD ["streamlit", "run", "ui/app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]

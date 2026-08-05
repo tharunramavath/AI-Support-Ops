@@ -1,0 +1,46 @@
+# ────────────────────────────────────────────────────────────────────────────
+# Project tooling configuration (ruff lint/format, pytest defaults).
+# Python itself is 3.11+ (matches the Docker runtime image).
+# ────────────────────────────────────────────────────────────────────────────
+[project]
+name = "ai-support-ops"
+version = "1.0.0"
+description = "Multi-agent AI system for end-to-end customer support automation"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "AI Support Ops Team" }]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = [
+    ".venv",
+    "venv",
+    "data",
+    "docs",
+    ".git",
+]
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes (unused imports, undefined names)
+    "I",   # isort
+    "B",   # bugbear
+    "UP",  # pyupgrade
+    "S",   # bandit (security)
+]
+ignore = [
+    "E501",   # line length enforced by formatter
+    "S101",   # allow assert in tests
+    "S311",   # allow random for ticket IDs
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S311"]
+"scripts/**" = ["S311"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

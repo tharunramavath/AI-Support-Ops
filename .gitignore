@@ -1,0 +1,42 @@
+# ─── Python ────────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+*.log
+
+# ─── Secrets & local config ────────────────────────────────────────────────
+# Never commit real credentials. `.env` is your local config (copy from
+# .env.example); `.env.*` patterns keep any per-environment files out.
+.env
+.env.*
+!.env.example
+config/gmail_token.json
+
+# ─── Data & runtime artifacts ──────────────────────────────────────────────
+data/
+*.db
+*.sqlite3
+chroma/
+.deepeval/
+
+# ─── IDE / OS ──────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ─── Docker ────────────────────────────────────────────────────────────────
+docker-compose.override.yml
