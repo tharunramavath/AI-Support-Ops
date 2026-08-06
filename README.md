@@ -408,5 +408,4 @@ See [docs/monitoring.md](docs/monitoring.md) for alerting ideas and cost monitor
 
 ## License
 
-All rights reserved. Contact the project owner before redistributing or modifying this
-codebase.
+MIT License. See [LICENSE](LICENSE) for details.
