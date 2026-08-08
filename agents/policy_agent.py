@@ -5,7 +5,6 @@ to the current support case.
 """
 from __future__ import annotations
 
-import json
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -17,6 +16,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.llm_factory import chat_with_fallback
 from agents.models import PolicyResult, SupportState
 from agents.prompts.system_prompts import POLICY_HUMAN, POLICY_SYSTEM
+from agents.utils import clean_and_parse_json, to_bool
 from config.settings import get_settings
 
 log = structlog.get_logger(__name__)
@@ -104,15 +104,14 @@ def policy_agent(state: SupportState) -> SupportState:
         ]
 
         response = chat_with_fallback(messages)
-        raw = _clean_json(response)
-        data = json.loads(raw)
+        data = clean_and_parse_json(response)
 
         result = PolicyResult(
             applicable_policies=data.get("applicable_policies", []),
             policy_summary=data.get("policy_summary", ""),
             constraints=data.get("constraints", []),
-            can_auto_resolve=bool(data.get("can_auto_resolve", False)),
-            escalation_required=bool(data.get("escalation_required", False)),
+            can_auto_resolve=to_bool(data.get("can_auto_resolve", False)),
+            escalation_required=to_bool(data.get("escalation_required", False)),
         )
 
         elapsed = (time.perf_counter() - start) * 1000
@@ -153,11 +152,4 @@ def policy_agent(state: SupportState) -> SupportState:
         }
 
 
-def _clean_json(raw: str) -> str:
-    raw = raw.strip()
-    if raw.startswith("```"):
-        parts = raw.split("```")
-        raw = parts[1] if len(parts) > 1 else raw
-        if raw.startswith("json"):
-            raw = raw[4:]
-    return raw.strip()
+

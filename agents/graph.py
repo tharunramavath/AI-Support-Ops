@@ -27,8 +27,62 @@ from agents.models import SupportState, new_ticket_id
 from agents.policy_agent import policy_agent
 from agents.priority_agent import priority_agent
 from agents.response_agent import response_agent
+from monitoring.tracer import set_trace_input, start_agent_span
+
+# Key under which the Langfuse trace object travels inside the state dict.
+# It is set before graph.invoke() and popped before the state is returned so
+# Redis/DB serialisation never touches the (non-JSON) Langfuse client.
+_TRACE_KEY = "langfuse_trace_client"
 
 log = structlog.get_logger(__name__)
+
+
+# ─── Langfuse tracing ───────────────────────────────────────────────────────
+
+# Maps an agent's state key to the human-readable span output.
+_AGENT_OUTPUT_KEY = {
+    "dispatcher_agent": "category",
+    "intent_agent": "intent_result",
+    "knowledge_agent": "knowledge_result",
+    "priority_agent": "priority_result",
+    "customer_history_agent": "customer_history_result",
+    "policy_agent": "policy_result",
+    "decision_agent": "decision_result",
+    "response_agent": "response_result",
+}
+
+
+def _compact_input(state: SupportState) -> dict:
+    """Relevant span input for an agent (user message + routing context)."""
+    return {
+        "message": state.get("raw_message", "")[:2000],
+        "ticket_id": state.get("ticket_id"),
+    }
+
+
+def _traced(fn):
+    """Wrap a graph node so its run becomes a Langfuse agent span."""
+    name = fn.__name__
+
+    def traced(state: SupportState) -> SupportState:
+        span_ctx = start_agent_span(
+            state.get(_TRACE_KEY), name, input_data=_compact_input(state)
+        )
+        start = time.perf_counter()
+        try:
+            result = fn(state)
+        except Exception:
+            span_ctx.close()
+            raise
+        elapsed_ms = int((time.perf_counter() - start) * 1000)
+        out_key = _AGENT_OUTPUT_KEY.get(name)
+        output = (
+            {out_key: result.get(out_key)} if out_key and result.get(out_key) else None
+        )
+        span_ctx.close(output=(output, {"latency_ms": elapsed_ms}))
+        return result
+
+    return traced
 
 
 # ─── Parallel specialist fan-out ─────────────────────────────────────────────
@@ -60,7 +114,7 @@ def _merge_result(merged: dict[str, Any], result: SupportState) -> None:
 def _run_batch(agents, state: SupportState, merged: dict[str, Any]) -> None:
     """Run a batch of agents concurrently and merge their outputs."""
     with ThreadPoolExecutor(max_workers=len(agents)) as pool:
-        futures = {pool.submit(fn, state): fn.__name__ for fn in agents}
+        futures = {pool.submit(_traced(fn), state): fn.__name__ for fn in agents}
         for future in as_completed(futures):
             name = futures[future]
             try:
@@ -99,10 +153,10 @@ def parallel_specialists(state: SupportState) -> SupportState:
 def build_graph() -> StateGraph:
     graph = StateGraph(SupportState)
 
-    graph.add_node("dispatcher", dispatcher_agent)
-    graph.add_node("specialists", parallel_specialists)
-    graph.add_node("decision", decision_agent)
-    graph.add_node("response", response_agent)
+    graph.add_node("dispatcher", _traced(dispatcher_agent))
+    graph.add_node("specialists", _traced(parallel_specialists))
+    graph.add_node("decision", _traced(decision_agent))
+    graph.add_node("response", _traced(response_agent))
 
     graph.set_entry_point("dispatcher")
     graph.add_edge("dispatcher", "specialists")
@@ -132,6 +186,7 @@ def run_support_workflow(
     channel: str = "api",
     attachments: list[str] | None = None,
     ticket_id: str | None = None,
+    trace=None,
 ) -> SupportState:
     """
     Main entry point for processing a support ticket end-to-end.
@@ -139,6 +194,7 @@ def run_support_workflow(
     """
     t0 = time.perf_counter()
     tid = ticket_id or new_ticket_id()
+    set_trace_input(trace, raw_message)
 
     initial_state: SupportState = {
         "ticket_id": tid,
@@ -155,6 +211,7 @@ def run_support_workflow(
         "approval_notes": "",
         "final_sent": False,
         "langfuse_trace_id": None,
+        _TRACE_KEY: trace,  # threaded to every node, including pool workers
     }
 
     log.info("workflow_start", ticket_id=tid, channel=channel, email=customer_email)
@@ -170,12 +227,13 @@ def run_support_workflow(
             status=final_state.get("status"),
             elapsed_ms=elapsed_ms,
         )
+        final_state.pop(_TRACE_KEY, None)
         return final_state
     except Exception as exc:
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         log.error("workflow_failed", ticket_id=tid, error=str(exc))
         return {
-            **initial_state,
+            **{k: v for k, v in initial_state.items() if k != _TRACE_KEY},
             "status": "error",
             "error": str(exc),
             "processing_time_ms": elapsed_ms,

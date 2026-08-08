@@ -15,7 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.models import ApprovalRequest
 from agents.tools.gmail_tool import send_reply as gmail_send
-from agents.tools.slack_tool import send_reply as slack_send
 from db.cache import cache_ticket_state, get_ticket_state
 from db.database import Ticket, get_db
 
@@ -68,7 +67,9 @@ async def approve_ticket(
     subject = response_result.get("subject", f"Re: {ticket.category} support request")
     channel = ticket.channel
 
-    # Send via appropriate channel
+    # Send via the source channel. We only claim a reply was *sent* when a real
+    # delivery actually happened — otherwise the ticket stays "approved" and
+    # `final_sent` reflects the truth for the UI.
     sent = False
     if channel == "gmail":
         sent = gmail_send(
@@ -77,14 +78,23 @@ async def approve_ticket(
             body=final_body,
         )
     elif channel == "slack":
-        sent = slack_send(
-            channel=ticket.customer_email,  # DM or channel name
-            message=final_body,
+        # We don't store the customer's Slack channel/thread for API-ingested
+        # tickets, so there is no real delivery target here. Using the email
+        # address as a channel name would post to a bogus channel, so instead we
+        # mark the reply as undelivered and leave it for the ops UI to send.
+        log.warning(
+            "slack_reply_not_delivered",
+            ticket_id=ticket_id,
+            reason="no_customer_slack_channel_available",
         )
     else:
-        # Default: log as sent (webhook/API callers handle delivery)
-        log.info("ticket_approved_no_channel_delivery", ticket_id=ticket_id, channel=channel)
-        sent = True
+        # API/webhook/website channels: delivery is handled by the caller, so we
+        # record the approval without pretending we sent anything.
+        log.info(
+            "ticket_approved_no_channel_delivery",
+            ticket_id=ticket_id,
+            channel=channel,
+        )
 
     ticket.human_approved = True
     ticket.approval_notes = payload.notes

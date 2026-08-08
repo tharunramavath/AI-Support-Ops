@@ -34,9 +34,13 @@ chroma/
 # ─── IDE / OS ──────────────────────────────────────────────────────────────
 .idea/
 .vscode/
+.opencode/
 *.swp
 .DS_Store
 Thumbs.db
 
 # ─── Docker ────────────────────────────────────────────────────────────────
 docker-compose.override.yml
+
+# ─── Local tutorial build ──────────────────────────────────────────────────
+tutorial.html

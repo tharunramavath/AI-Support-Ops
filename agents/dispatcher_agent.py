@@ -5,7 +5,6 @@ This is always the first node in the graph.
 """
 from __future__ import annotations
 
-import json
 import time
 
 import structlog
@@ -14,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.llm_factory import chat_with_fallback
 from agents.models import SupportState, TicketCategory
 from agents.prompts.system_prompts import DISPATCHER_HUMAN, DISPATCHER_SYSTEM
+from agents.utils import clean_and_parse_json
 from config.settings import get_settings
 
 log = structlog.get_logger(__name__)
@@ -41,16 +41,7 @@ def dispatcher_agent(state: SupportState) -> SupportState:
         ]
 
         response = chat_with_fallback(messages)
-        raw = response.strip()
-
-        # Strip markdown code fences if model wraps JSON
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        raw = raw.strip()
-
-        data = json.loads(raw)
+        data = clean_and_parse_json(response)
         category = data.get("category", "unknown")
 
         # Validate category

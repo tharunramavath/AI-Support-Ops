@@ -29,6 +29,7 @@ from tenacity import (
 )
 
 from config.settings import get_settings
+from monitoring.tracer import record_llm_generation
 
 log = structlog.get_logger(__name__)
 
@@ -96,7 +97,36 @@ def get_llm(provider: Optional[str] = None, model: Optional[str] = None) -> Base
 def _invoke_once(llm: BaseChatModel, messages) -> str:
     """Invoke a chat model once with bounded retries. Returns content as str."""
     result = llm.invoke(messages)
-    return result.content
+    return result
+
+
+def _extract_usage(result) -> Optional[dict]:
+    """Extract token usage from a LangChain AIMessage for Langfuse.
+
+    Langfuse v2 expects usage as {"input": n, "output": n, "total": n}.
+    """
+    usage_metadata = getattr(result, "usage_metadata", None) or {}
+    input_tokens = usage_metadata.get("input_tokens")
+    output_tokens = usage_metadata.get("output_tokens")
+    total = usage_metadata.get("total_tokens")
+    if not any([input_tokens, output_tokens, total]):
+        # Fall back to response_metadata when usage_metadata is absent.
+        rm = getattr(result, "response_metadata", {}) or {}
+        for key in ("token_usage", "usage"):
+            raw = rm.get(key)
+            if raw:
+                input_tokens = input_tokens or raw.get("prompt_tokens") or raw.get("input_tokens")
+                output_tokens = output_tokens or raw.get("completion_tokens") or raw.get("output_tokens")
+                total = total or raw.get("total_tokens")
+                break
+    usage: dict = {}
+    if input_tokens is not None:
+        usage["input"] = int(input_tokens)
+    if output_tokens is not None:
+        usage["output"] = int(output_tokens)
+    if total is not None:
+        usage["total"] = int(total)
+    return usage or None
 
 
 def chat_with_fallback(messages) -> str:
@@ -124,13 +154,25 @@ def chat_with_fallback(messages) -> str:
         try:
             start = time.perf_counter()
             llm = get_llm(provider=provider)
-            content = _invoke_once(llm, messages)
+            result = _invoke_once(llm, messages)
             elapsed = (time.perf_counter() - start) * 1000
+            content = result.content
             log.info(
                 "llm_invocation_ok",
                 provider=provider,
                 latency_ms=round(elapsed),
             )
+            # Record the LLM call under the active agent span (Langfuse).
+            try:
+                record_llm_generation(
+                    model=getattr(llm, "model_name", None) or getattr(llm, "model", None),
+                    provider=provider,
+                    messages=messages,
+                    output=content,
+                    usage=_extract_usage(result),
+                )
+            except Exception as exc:
+                log.warning("llm_trace_generation_failed", error=str(exc)[:200])
             return content
         except Exception as exc:
             last_exc = exc

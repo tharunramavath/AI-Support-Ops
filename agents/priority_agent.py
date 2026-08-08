@@ -5,7 +5,6 @@ Uses both rule-based signals and LLM judgement.
 """
 from __future__ import annotations
 
-import json
 import time
 
 import structlog
@@ -14,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.llm_factory import chat_with_fallback
 from agents.models import PriorityResult, SupportState, TicketPriority
 from agents.prompts.system_prompts import PRIORITY_HUMAN, PRIORITY_SYSTEM
+from agents.utils import clean_and_parse_json
 from config.settings import get_settings
 
 log = structlog.get_logger(__name__)
@@ -55,8 +55,7 @@ def priority_agent(state: SupportState) -> SupportState:
         ]
 
         response = chat_with_fallback(messages)
-        raw = _clean_json(response)
-        data = json.loads(raw)
+        data = clean_and_parse_json(response)
 
         priority_str = data.get("priority", "medium")
         try:
@@ -119,11 +118,4 @@ def priority_agent(state: SupportState) -> SupportState:
         }
 
 
-def _clean_json(raw: str) -> str:
-    raw = raw.strip()
-    if raw.startswith("```"):
-        parts = raw.split("```")
-        raw = parts[1] if len(parts) > 1 else raw
-        if raw.startswith("json"):
-            raw = raw[4:]
-    return raw.strip()
+

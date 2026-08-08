@@ -81,10 +81,31 @@ def api_get(path: str, params: dict | None = None) -> Optional[Any]:
         return None
 
 
+@st.cache_data(ttl=5, show_spinner=False)
+def get_pending_approvals_cached() -> list:
+    return api_get("/approvals/pending") or []
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def get_tickets_cached(limit: int = 200) -> list:
+    return api_get("/tickets", params={"limit": limit}) or []
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def get_knowledge_documents_cached() -> list:
+    return api_get("/knowledge/documents") or []
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def get_customers_cached() -> list:
+    return api_get("/customers") or []
+
+
 def api_post(path: str, data: dict) -> Optional[Any]:
     try:
         r = requests.post(f"{API_BASE}{path}", json=data, timeout=30)
         r.raise_for_status()
+        st.cache_data.clear()  # Clear cache on mutation
         return r.json()
     except Exception as e:
         st.error(f"API error: {e}")
@@ -137,10 +158,10 @@ with st.sidebar:
     st.caption("AI Operations Center")
     st.divider()
 
-    pending = api_get("/approvals/pending") or []
+    pending = get_pending_approvals_cached()
     st.metric("Pending Approvals", len(pending))
 
-    all_tickets = api_get("/tickets", params={"limit": 200}) or []
+    all_tickets = get_tickets_cached()
     df_all = pd.DataFrame(all_tickets) if all_tickets else pd.DataFrame()
 
     if not df_all.empty:
@@ -151,6 +172,7 @@ with st.sidebar:
 
     st.divider()
     if st.button("🔄 Refresh All", use_container_width=True):
+        st.cache_data.clear()
         st.rerun()
 
 
@@ -290,7 +312,7 @@ with tabs[0]:
 with tabs[1]:
     st.header("🎯 Human Approval Queue")
 
-    pending_list = api_get("/approvals/pending") or []
+    pending_list = get_pending_approvals_cached()
 
     if not pending_list:
         st.info("✅ No tickets awaiting approval. Great job, team!")
@@ -489,7 +511,7 @@ with tabs[3]:
                 st.info("No results found.")
 
         st.subheader("All Documents")
-        docs = api_get("/knowledge/documents") or []
+        docs = get_knowledge_documents_cached()
         if docs:
             st.dataframe(
                 pd.DataFrame(docs)[["id", "title", "source", "tags", "created_at"]],
@@ -503,7 +525,7 @@ with tabs[3]:
 with tabs[4]:
     st.header("👥 Customer Management")
 
-    customers = api_get("/customers") or []
+    customers = get_customers_cached()
     if customers:
         df_cust = pd.DataFrame(customers)
         st.dataframe(df_cust, use_container_width=True)
@@ -531,6 +553,7 @@ with tabs[4]:
                 timeout=10,
             )
             if result.ok:
+                st.cache_data.clear()
                 st.success("Customer updated!")
                 st.rerun()
     else:

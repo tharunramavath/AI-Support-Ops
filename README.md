@@ -221,14 +221,19 @@ list). Key settings:
 | `DATABASE_URL`                | SQLAlchemy async URL (SQLite default, PG-ready)     | `sqlite+aiosqlite:///…`      |
 | `REDIS_URL`                   | Redis connection                                    | `redis://localhost:6379/0`   |
 | `REDIS_TTL_SECONDS`           | Ticket-cache TTL (UI polling)                       | `3600`                       |
-| `API_HOST` / `API_PORT`       | Bind address / port for the FastAPI server          | `0.0.0.0` : `8080`           |
-| `API_SECRET_KEY`              | Reserved for auth (see Production Hardening)        | dev placeholder              |
-| `ALLOWED_ORIGINS`             | CORS origins (comma-separated) for the UI           | `http://localhost:8501`      |
+| `API_HOST` / `API_PORT`       | Bind address / port for the FastAPI server   | `0.0.0.0` : `8080` |
+| `API_SECRET_KEY`              | Reserved — no auth middleware is implemented yet | dev placeholder              |
+| `ALLOWED_ORIGINS`             | CORS origins (comma-separated) for the UI     | `http://localhost:8501`      |
 | `COMPANY_NAME`                | Company name used across prompts & replies          | `Acme Corp`                  |
 | `COMPANY_SLA_HOURS_*`        | SLA response hours per priority (low/medium/high/critical) | `72` / `24` / `4` / `1` |
 | `GMAIL_CLIENT_ID/SECRET`      | Gmail OAuth2 (see [Channel Integrations](#channel-integrations)) | —            |
 | `SLACK_BOT_TOKEN`             | Slack app token (see [Channel Integrations](#channel-integrations)) | — |
 | `HUMAN_APPROVAL_SLACK_CHANNEL`| Slack channel for approval/escalation requests       | `#support-escalations`        |
+| `HUMAN_APPROVAL_EMAIL`        | Reserved — no email-notification wiring exists yet     | — |
+| `SLACK_SIGNING_SECRET`         | Reserved — no Slack webhook endpoints exist yet       | — |
+| `SLACK_SUPPORT_CHANNEL`        | Reserved — replies go to the ticket's own channel     | `#support` |
+| `GMAIL_POLL_INTERVAL_SECONDS`  | Gmail poller poll interval (seconds)                  | `60` |
+| `INTERNAL_API_BASE`            | API base URL the Gmail poller posts tickets to        | `http://localhost:8080/api/v1` |
 | `LANGFUSE_PUBLIC_KEY/SECRET`  | Langfuse tracing (optional)                          | —                            |
 | `LANGFUSE_HOST`               | Langfuse host (self-hosted)                          | `https://cloud.langfuse.com`  |
 | `LOG_LEVEL` / `LOG_FORMAT`    | Logging verbosity & format (`json` / `pretty`)       | `INFO` / `pretty`            |

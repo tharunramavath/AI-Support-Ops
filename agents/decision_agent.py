@@ -5,7 +5,6 @@ This is the coordinator node — it combines all signals into one decision.
 """
 from __future__ import annotations
 
-import json
 import time
 
 import structlog
@@ -14,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agents.llm_factory import chat_with_fallback
 from agents.models import DecisionAction, DecisionResult, SupportState, TicketPriority
 from agents.prompts.system_prompts import DECISION_HUMAN, DECISION_SYSTEM
+from agents.utils import clean_and_parse_json
 from config.settings import get_settings
 
 log = structlog.get_logger(__name__)
@@ -85,8 +85,7 @@ def decision_agent(state: SupportState) -> SupportState:
         ]
 
         response = chat_with_fallback(messages)
-        raw = _clean_json(response)
-        data = json.loads(raw)
+        data = clean_and_parse_json(response)
 
         action_str = data.get("action", "human_review")
         try:
@@ -97,7 +96,7 @@ def decision_agent(state: SupportState) -> SupportState:
         result = DecisionResult(
             action=action,
             reasoning=data.get("reasoning", ""),
-            confidence=float(data.get("confidence", 0.5)),
+            confidence=_parse_confidence(data.get("confidence", 0.5)),
             assigned_team=data.get("assigned_team"),
             follow_up_questions=data.get("follow_up_questions", []),
         )
@@ -155,11 +154,35 @@ def _infer_team(category: str) -> str:
     return mapping.get(category, "support")
 
 
-def _clean_json(raw: str) -> str:
-    raw = raw.strip()
-    if raw.startswith("```"):
-        parts = raw.split("```")
-        raw = parts[1] if len(parts) > 1 else raw
-        if raw.startswith("json"):
-            raw = raw[4:]
-    return raw.strip()
+def _parse_confidence(value) -> float:
+    """Parse a confidence value into [0.0, 1.0], tolerant of LLM output quirks.
+
+    LLMs occasionally emit percentages ("92%"), textual estimates
+    ("high", "0.9"), or misshapen numerics. Anything unparseable falls back to
+    a conservative default instead of discarding the whole decision.
+    """
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)):
+        n = float(value)
+    elif isinstance(value, str):
+        text = value.strip().lower().rstrip("%")
+        if text in ("high", "very_high", "highly confident"):
+            n = 0.9
+        elif text in ("medium", "moderate", "likely"):
+            n = 0.6
+        elif text in ("low", "unsure", "uncertain"):
+            n = 0.3
+        else:
+            try:
+                n = float(text)
+            except ValueError:
+                return 0.5
+    else:
+        return 0.5
+    if n > 1.0:
+        n /= 100.0
+    return max(0.0, min(1.0, n))
+
+
+

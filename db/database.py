@@ -303,3 +303,85 @@ All plans include a 14-day free trial. Cancel anytime.""",
                     )
                 )
         await session.commit()
+
+
+from functools import lru_cache
+from sqlalchemy import create_engine, text
+
+_sync_engine = None
+
+def get_sync_engine():
+    """
+    Build a single reusable synchronous engine.
+    Cached so we don't create a new engine (and connection pool) on every lookup.
+    """
+    global _sync_engine
+    if _sync_engine is None:
+        settings = get_settings()
+        db_url = settings.database_url.replace("+aiosqlite", "").replace("+asyncpg", "+psycopg2")
+        connect_args = {"check_same_thread": False} if "sqlite" in db_url else {}
+        _sync_engine = create_engine(db_url, connect_args=connect_args)
+    return _sync_engine
+
+
+def fetch_customer_data_sync(customer_email: str) -> dict:
+    """
+    Fetch customer data from the database synchronously.
+    Returns a dict with ticket history and account metadata.
+    """
+    engine = get_sync_engine()
+
+    data = {
+        "customer_id": None,
+        "is_vip": False,
+        "total_tickets": 0,
+        "open_tickets": 0,
+        "previous_issues": [],
+        "subscription_tier": None,
+        "lifetime_value": None,
+    }
+
+    try:
+        with engine.connect() as conn:
+            # Customer record
+            row = conn.execute(
+                text(
+                    "SELECT id, is_vip, subscription_tier, lifetime_value "
+                    "FROM customers WHERE email = :email"
+                ),
+                {"email": customer_email},
+            ).fetchone()
+
+            if row:
+                data["customer_id"] = str(row[0])
+                data["is_vip"] = bool(row[1])
+                data["subscription_tier"] = row[2]
+                data["lifetime_value"] = row[3]
+
+                # Ticket history
+                ticket_rows = conn.execute(
+                    text(
+                        "SELECT status, category, created_at "
+                        "FROM tickets WHERE customer_email = :email "
+                        "ORDER BY created_at DESC LIMIT 20"
+                    ),
+                    {"email": customer_email},
+                ).fetchall()
+
+                data["total_tickets"] = len(ticket_rows)
+                data["open_tickets"] = sum(
+                    1
+                    for r in ticket_rows
+                    if r[0] not in ("closed", "sent")
+                )
+                data["previous_issues"] = list(
+                    {r[1] for r in ticket_rows if r[1]}
+                )[:10]
+
+    except Exception as exc:
+        import structlog
+        db_log = structlog.get_logger(__name__)
+        db_log.warning("customer_db_lookup_failed", email=customer_email, error=str(exc))
+
+    return data
+

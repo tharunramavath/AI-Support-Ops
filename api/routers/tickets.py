@@ -31,7 +31,7 @@ from db.cache import (
     register_ticket_hash,
 )
 from db.database import Customer, Ticket, get_db
-from monitoring.tracer import record_agent_span, record_decision_score, start_trace
+from monitoring.tracer import record_decision_score, start_trace
 
 log = structlog.get_logger(__name__)
 router = APIRouter()
@@ -61,21 +61,13 @@ async def _run_workflow_background(
                 channel=state_dict.get("channel", "api"),
                 attachments=state_dict.get("attachments", []),
                 ticket_id=ticket_id,
+                trace=trace,
             ),
         )
 
-        # Record Langfuse spans + outcome metrics for the ticket trace.
+        # Record outcome metrics for the ticket trace. Agent spans are
+        # recorded inside the workflow itself (nested under the trace).
         if trace is not None:
-            for entry in final_state.get("agent_logs") or []:
-                record_agent_span(
-                    trace,
-                    entry.get("agent", "unknown"),
-                    input_data={},
-                    output_data={
-                        k: v for k, v in entry.items() if k != "agent"
-                    },
-                    latency_ms=entry.get("latency_ms", 0),
-                )
             decision_r = final_state.get("decision_result") or {}
             priority_r = final_state.get("priority_result") or {}
             record_decision_score(
@@ -117,8 +109,31 @@ async def _run_workflow_background(
         try:
             response_r = final_state.get("response_result") or {}
             priority_r = final_state.get("priority_result") or {}
+            decision_r = final_state.get("decision_result") or {}
+            action = decision_r.get("action", "")
 
-            if response_r.get("requires_human_approval"):
+            if action == "escalate":
+                # Escalation has a dedicated Slack alert; no delivery to customer.
+                from agents.tools.slack_tool import send_escalation_alert
+                send_escalation_alert(
+                    ticket_id=ticket_id,
+                    customer_email=state_dict["customer_email"],
+                    category=final_state.get("category", "unknown"),
+                    priority=priority_r.get("priority", "medium"),
+                    reason=decision_r.get("reasoning", ""),
+                    assigned_team=decision_r.get("assigned_team", "support"),
+                    draft_response=response_r.get("body", ""),
+                )
+            elif action == "auto_reply":
+                # Auto-reply needs no human approval — deliver it immediately and
+                # record the outcome so final_sent/status reflect reality.
+                await _deliver_auto_reply(
+                    ticket_id=ticket_id,
+                    state_dict=state_dict,
+                    response_r=response_r,
+                    final_state=final_state,
+                )
+            elif response_r.get("requires_human_approval"):
                 from agents.tools.slack_tool import send_approval_request
                 send_approval_request(
                     ticket_id=ticket_id,
@@ -154,6 +169,75 @@ async def _run_workflow_background(
                 ticket_id=ticket_id,
                 error=str(db_exc),
             )
+
+
+async def _deliver_auto_reply(
+    ticket_id: str,
+    state_dict: dict,
+    response_r: dict,
+    final_state: dict,
+) -> None:
+    """
+    Deliver an auto-reply (no human approval needed) and persist the outcome.
+    Only Gmail has a real sender; other channels record delivery intent in
+    the logs/cache so the status reflects what actually happened.
+    """
+    from db.cache import cache_ticket_state
+    from db.database import get_session_factory
+    from agents.tools.gmail_tool import send_reply as gmail_send
+
+    channel = state_dict.get("channel", "api")
+    subject = response_r.get("subject", "")
+    body = response_r.get("body", "")
+    sent = False
+
+    if channel == "gmail":
+        sent = gmail_send(
+            to_email=state_dict["customer_email"],
+            subject=subject,
+            body=body,
+        )
+    else:
+        log.info(
+            "auto_reply_no_channel_delivery",
+            ticket_id=ticket_id,
+            channel=channel,
+        )
+
+    final_state["final_sent"] = sent
+    final_state["status"] = "sent" if sent else "approved"
+    if not sent:
+        final_state.setdefault("agent_logs", []).append(
+            {
+                "agent": "delivery",
+                "channel": channel,
+                "error": "auto_reply could not be delivered (no sender for channel)",
+            }
+        )
+
+    await cache_ticket_state(ticket_id, final_state)
+
+    try:
+        factory = get_session_factory()
+        async with factory() as session:
+            result = await session.execute(
+                select(Ticket).where(Ticket.ticket_id == ticket_id)
+            )
+            ticket_row = result.scalar_one_or_none()
+            if ticket_row:
+                ticket_row.final_sent = sent
+                ticket_row.status = final_state["status"]
+                ticket_row.agent_logs = final_state.get("agent_logs")
+                await session.commit()
+    except Exception as exc:
+        log.error("db_error_auto_reply", ticket_id=ticket_id, error=str(exc))
+
+    log.info(
+        "auto_reply_delivered",
+        ticket_id=ticket_id,
+        channel=channel,
+        sent=sent,
+    )
 
 
 @router.post("", response_model=TicketResponse, status_code=202)
@@ -298,6 +382,7 @@ def _ticket_to_dict(t: Ticket) -> dict:
         "knowledge_result": t.knowledge_result,
         "priority_result": t.priority_result,
         "policy_result": t.policy_result,
+        "customer_history_result": t.customer_history_result,
         "decision_result": t.decision_result,
         "response_result": t.response_result,
         "human_approved": t.human_approved,

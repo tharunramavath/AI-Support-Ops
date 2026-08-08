@@ -169,6 +169,12 @@ class SupportState(TypedDict, total=False):
     processing_time_ms: int
     langfuse_trace_id: Optional[str]
 
+    # Internal: the Langfuse trace client threaded through the graph so every
+    # node (including ThreadPoolExecutor workers) attaches spans to the right
+    # trace. Declared in the schema so LangGraph doesn't strip it; realistic
+    # JSON serialisation of states strips it before storage (see graph.py).
+    langfuse_trace_client: Optional[Any]
+
 
 # ─────────────────────────────────────────────
 # API-level schemas
