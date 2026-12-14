@@ -407,6 +407,7 @@ db/            SQLAlchemy models and Redis cache
 config/        settings, logging, policies.yaml
 eval/          evaluation set and last results
 ui/            Streamlit operations center
+streamlit_app.py  runs API and UI in one process, for hosting
 tests/         unit and integration tests
 ```
 

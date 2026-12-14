@@ -52,6 +52,7 @@ eval/         evaluation set and last results
 scripts/      evaluate.py, gmail_poller.py
 tests/        unit/ and integration/
 ui/           Streamlit app
+streamlit_app.py  runs API and UI in one process, for hosting
 ```
 
 ---
