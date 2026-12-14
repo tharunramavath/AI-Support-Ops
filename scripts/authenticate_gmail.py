@@ -5,7 +5,6 @@ Run this script in an interactive terminal.
 from __future__ import annotations
 
 import sys
-import os
 from pathlib import Path
 
 # Add project root to path

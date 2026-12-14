@@ -2,7 +2,7 @@
 Integration tests — require a running FastAPI server and real LLM keys.
 Run with: pytest tests/integration/ -v --timeout=120
 
-Set env: TEST_API_BASE=http://localhost:8080
+Set env: TEST_API_BASE=http://localhost:8080/api/v1
 """
 from __future__ import annotations
 

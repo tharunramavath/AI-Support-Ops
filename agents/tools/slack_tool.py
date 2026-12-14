@@ -1,12 +1,10 @@
 """
 Slack Integration Tool
-- Post support replies to Slack channels
 - Send escalation notifications with rich formatting
 - Post approval request notifications
 """
 from __future__ import annotations
 
-from typing import Optional
 
 import structlog
 
@@ -23,25 +21,6 @@ def _get_client():
     return WebClient(token=settings.slack_bot_token)
 
 
-def send_reply(
-    channel: str,
-    message: str,
-    thread_ts: Optional[str] = None,
-) -> bool:
-    """Post a support reply to a Slack channel."""
-    try:
-        client = _get_client()
-        kwargs = {"channel": channel, "text": message}
-        if thread_ts:
-            kwargs["thread_ts"] = thread_ts
-        client.chat_postMessage(**kwargs)
-        log.info("slack_reply_sent", channel=channel)
-        return True
-    except Exception as exc:
-        log.error("slack_send_failed", error=str(exc), channel=channel)
-        return False
-
-
 def send_escalation_alert(
     ticket_id: str,
     customer_email: str,
@@ -50,6 +29,7 @@ def send_escalation_alert(
     reason: str,
     assigned_team: str,
     draft_response: str,
+    approval_url: str,
 ) -> bool:
     """Send a rich escalation notification to the support escalation channel."""
     settings = get_settings()
@@ -91,29 +71,11 @@ def send_escalation_alert(
             },
         },
         {
-            "type": "actions",
-            "elements": [
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "✅ Approve"},
-                    "style": "primary",
-                    "value": f"approve:{ticket_id}",
-                    "action_id": "approve_ticket",
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "✏️ Review & Edit"},
-                    "value": f"edit:{ticket_id}",
-                    "action_id": "edit_ticket",
-                },
-                {
-                    "type": "button",
-                    "text": {"type": "plain_text", "text": "❌ Reject"},
-                    "style": "danger",
-                    "value": f"reject:{ticket_id}",
-                    "action_id": "reject_ticket",
-                },
-            ],
+            "type": "section",
+            "text": {
+                "type": "mrkdwn",
+                "text": f"<{approval_url}|🔗 Review in Operations Center>",
+            },
         },
     ]
 

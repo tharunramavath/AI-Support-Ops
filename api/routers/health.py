@@ -39,9 +39,9 @@ async def ready():
 
     # ChromaDB heartbeat
     try:
-        from agents.knowledge_agent import _get_vector_store
+        from retrieval.store import get_collection
 
-        _get_vector_store()._client.heartbeat()
+        get_collection().count()
     except Exception as exc:
         log.warning("readiness_chroma_failed", error=str(exc))
         failures.append(f"chromadb: {exc}")

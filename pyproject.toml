@@ -1,5 +1,5 @@
 # ────────────────────────────────────────────────────────────────────────────
-# Project tooling configuration (ruff lint/format, pytest defaults).
+# Project tooling configuration (ruff lint/format; pytest is configured in pytest.ini).
 # Python itself is 3.11+ (matches the Docker runtime image).
 # ────────────────────────────────────────────────────────────────────────────
 [project]
@@ -40,7 +40,3 @@ ignore = [
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S311"]
 "scripts/**" = ["S311"]
-
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
-testpaths = ["tests"]

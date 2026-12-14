@@ -1,11 +1,12 @@
 """
 Database layer — SQLAlchemy async models and session factory.
-Tables: customers, tickets, agent_run_logs, knowledge_documents
+Tables: customers, tickets, ticket_messages, knowledge_documents
 """
 from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from pathlib import Path
 from typing import AsyncGenerator
 
 from sqlalchemy import (
@@ -94,6 +95,18 @@ class Ticket(Base):
     customer_rel = relationship("Customer", back_populates="tickets")
 
 
+class TicketMessage(Base):
+    """Conversation memory: follow-up messages and the replies that went out."""
+
+    __tablename__ = "ticket_messages"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ticket_id = Column(String(20), ForeignKey("tickets.ticket_id"), nullable=False, index=True)
+    role = Column(String(10), nullable=False)  # "customer" or "agent"
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
 class KnowledgeDocument(Base):
     __tablename__ = "knowledge_documents"
 
@@ -166,7 +179,7 @@ async def seed_demo_data() -> None:
     """Insert demo customers and knowledge docs for testing."""
     from sqlalchemy import select
 
-    from agents.knowledge_agent import ingest_document
+    from retrieval.store import ingest_document
 
     factory = get_session_factory()
     async with factory() as session:
@@ -204,108 +217,31 @@ async def seed_demo_data() -> None:
 
         await session.commit()
 
-    # Demo knowledge documents — ingested into ChromaDB (vector store) and
-    # recorded in SQLite so the knowledge/documents endpoints stay consistent
-    # with the vector store. Idempotent: a title already present is skipped.
-    demo_docs = [
-        {
-            "title": "Refund Policy",
-            "content": """Our refund policy allows customers to request a full refund within 30 days
-of purchase, no questions asked. Between 30 and 90 days, we offer a 50% partial refund.
-After 90 days, refunds are only issued for defective products.
-
-To request a refund, customers should email support with their order number and reason.
-Refunds are processed within 5-7 business days to the original payment method.
-
-VIP and Enterprise customers receive extended refund windows: 60 days for full refunds
-and 120 days for partial refunds.""",
-            "source": "policy",
-            "tags": ["refund", "billing"],
-        },
-        {
-            "title": "Password Reset Guide",
-            "content": """To reset your password:
-1. Go to the login page and click 'Forgot Password'
-2. Enter your registered email address
-3. Check your inbox for the password reset email (may take up to 5 minutes)
-4. Click the link in the email — it expires in 24 hours
-5. Enter and confirm your new password
-
-If you don't receive the email, check your spam folder.
-If the problem persists, contact support with your account email.""",
-            "source": "faq",
-            "tags": ["technical", "account"],
-        },
-        {
-            "title": "API Rate Limits",
-            "content": """Our API enforces the following rate limits:
-- Free tier: 100 requests per minute
-- Pro tier: 1,000 requests per minute
-- Enterprise tier: 10,000 requests per minute
-
-Rate limit headers are included in every response:
-X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset
-
-When you exceed the limit, you receive a 429 Too Many Requests response.
-Implement exponential backoff with jitter for retrying rate-limited requests.""",
-            "source": "documentation",
-            "tags": ["technical", "api"],
-        },
-        {
-            "title": "Subscription Plans",
-            "content": """We offer three subscription plans:
-
-Starter ($19/month):
-- Up to 5 users
-- 10GB storage
-- Email support
-- 99.5% uptime SLA
-
-Pro ($79/month):
-- Up to 25 users
-- 100GB storage
-- Priority email + chat support
-- 99.9% uptime SLA
-
-Enterprise (Custom pricing):
-- Unlimited users
-- Custom storage
-- Dedicated support manager
-- 99.99% uptime SLA
-- Custom SLA agreements
-
-All plans include a 14-day free trial. Cancel anytime.""",
-            "source": "sales",
-            "tags": ["billing", "sales"],
-        },
-    ]
-
+    # The knowledge base shipped with the repo (kb/*.md). Titles already present are skipped.
     async with factory() as session:
-        for doc in demo_docs:
-            existing_doc = await session.execute(
+        for doc in load_kb_documents():
+            existing = await session.execute(
                 select(KnowledgeDocument).where(KnowledgeDocument.title == doc["title"])
             )
-            if not existing_doc.scalar_one_or_none():
-                doc_id = await asyncio.to_thread(
-                    ingest_document,
-                    title=doc["title"],
-                    content=doc["content"],
-                    source=doc["source"],
-                    tags=doc["tags"],
-                )
-                session.add(
-                    KnowledgeDocument(
-                        title=doc["title"],
-                        content=doc["content"],
-                        source=doc["source"],
-                        tags=doc["tags"],
-                        chroma_doc_id=doc_id,
-                    )
-                )
+            if existing.scalars().first():
+                continue
+            doc_id = await asyncio.to_thread(ingest_document, **doc)
+            session.add(KnowledgeDocument(**doc, chroma_doc_id=doc_id))
         await session.commit()
 
 
-from functools import lru_cache
+def load_kb_documents() -> list[dict]:
+    """Read kb/*.md. The first line of each file is its title."""
+    documents = []
+    for path in sorted((Path(__file__).resolve().parent.parent / "kb").glob("*.md")):
+        heading, _, body = path.read_text(encoding="utf-8").partition("\n")
+        documents.append(
+            {"title": heading.lstrip("# ").strip(), "content": body.strip(),
+             "source": "kb", "tags": [path.stem]}
+        )
+    return documents
+
+
 from sqlalchemy import create_engine, text
 
 _sync_engine = None
@@ -324,7 +260,7 @@ def get_sync_engine():
     return _sync_engine
 
 
-def fetch_customer_data_sync(customer_email: str) -> dict:
+def fetch_customer_data_sync(customer_email: str, exclude_ticket_id: str | None = None) -> dict:
     """
     Fetch customer data from the database synchronously.
     Returns a dict with ticket history and account metadata.
@@ -363,9 +299,10 @@ def fetch_customer_data_sync(customer_email: str) -> dict:
                     text(
                         "SELECT status, category, created_at "
                         "FROM tickets WHERE customer_email = :email "
+                        "AND ticket_id != :exclude "
                         "ORDER BY created_at DESC LIMIT 20"
                     ),
-                    {"email": customer_email},
+                    {"email": customer_email, "exclude": exclude_ticket_id or ""},
                 ).fetchall()
 
                 data["total_tickets"] = len(ticket_rows)

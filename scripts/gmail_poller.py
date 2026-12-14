@@ -55,7 +55,6 @@ def process_email(email: dict) -> bool:
         "customer_email": customer_email,
         "customer_name": customer_name,
         "channel": "gmail",
-        "attachments": [],
     }
 
     try:

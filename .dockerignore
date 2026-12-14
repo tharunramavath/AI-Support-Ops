@@ -32,3 +32,16 @@ venv/
 # ─── OS junk ───────────────────────────────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# Local study notes
+learning-guide.html
+tutorial.html
+
+# Credentials and local tool folders
+config/gmail_token.json
+.opencode/
+.claude/
+.deepeval/
+
+# Streamlit secrets (API key)
+.streamlit/secrets.toml

@@ -14,19 +14,18 @@ asynchronously in the background.
 ### `GET /health` — Liveness
 
 ```json
-{ "status": "ok" }
+{ "status": "ok", "company": "Acme Corp" }
 ```
 
 ### `GET /health/ready` — Readiness
 
-Checks ChromaDB and Redis. Returns `200` when both are reachable:
+`200` with `{"status": "ready"}` when ChromaDB and Redis are reachable. Otherwise `503`:
 
 ```json
-{ "status": "ready", "checks": { "chromadb": "ok", "redis": "ok" } }
+{ "status": "not_ready", "dependencies": ["redis: <error>"] }
 ```
 
-Returns `503` with the failing check listed if either dependency is down. Docker
-Compose waits on this before marking the API healthy.
+Without Redis the API still works; only readiness reports it.
 
 ---
 
@@ -34,151 +33,86 @@ Compose waits on this before marking the API healthy.
 
 ### `POST /api/v1/tickets` — Submit a ticket
 
-**Request:**
-
 ```json
 {
   "customer_email": "alice@example.com",
   "customer_name": "Alice",
-  "raw_message": "I was charged twice for my subscription and want a refund.",
-  "channel": "api",
-  "attachments": []
+  "raw_message": "How do I reset my password?",
+  "channel": "api"
 }
 ```
 
-| Field           | Type   | Required | Notes                                |
-| --------------- | ------ | -------- | ------------------------------------ |
-| `customer_email`| string | yes      | Validated as email, max 254 chars    |
-| `customer_name` | string | no       |                                     |
-| `raw_message`   | string | yes      | The customer's message (max 100k)    |
-| `channel`       | string | no       | `api`, `gmail`, `slack`, `web`, `whatsapp` (default `api`) |
-| `attachments`   | array  | no       | List of `{filename, content_type, size}` |
+| Field | Required | Notes |
+| --- | --- | --- |
+| `customer_email` | yes | |
+| `customer_name` | no | |
+| `raw_message` | yes | 1–50,000 characters |
+| `channel` | no | `api` (default), `gmail`, `slack`, `whatsapp`, `website`, `form` |
 
-**Responses:**
+Returns `202` with `ticket_id` and `status: "pending"`. `429` after 20 messages per hour
+for one customer, and an identical message within 5 minutes returns the existing ticket
+(both need Redis). `422` for invalid input.
 
-- `202 Accepted` — ticket queued for processing:
-  ```json
-  {
-    "ticket_id": "TKT-9f2c3e",
-    "status": "pending",
-    "category": null,
-    "priority": null,
-    "action": null,
-    "draft_response": null,
-    "requires_approval": true,
-    "created_at": "2026-08-03T10:15:00Z"
-  }
-  ```
-- `400` — validation error (bad email, empty message)
-- `429` — rate limited (more than 20 tickets/hour for this customer)
-- Duplicate submissions return the existing ticket's status instead of a new one.
+### `POST /api/v1/tickets/{ticket_id}/messages` — Customer follow-up
 
-> Processing happens in a thread-pool executor. Poll the ticket status endpoint until
-> `status` leaves `processing`.
+```json
+{ "message": "The reset email never arrived." }
+```
+
+Runs the workflow again with the conversation as context. Returns `202`, `404` for an
+unknown ticket, or `409` while the previous message is still processing.
+
+### `GET /api/v1/tickets/{ticket_id}/messages` — Conversation
+
+```json
+[
+  { "role": "customer", "content": "How do I reset my password?" },
+  { "role": "agent", "content": "Hi Alice, ..." }
+]
+```
+
+Agent entries are replies that were approved or auto-replied.
 
 ### `GET /api/v1/tickets` — List tickets
 
-Query params: `status` (`pending|in_progress|waiting_approval|approved|sent|escalated|closed`),
-`priority` (`critical|high|medium|low`), `category`, `limit` (default 50, max 200),
-`offset` (default 0).
+Query parameters: `status`, `priority`, `category`, `limit` (default 50, max 200),
+`offset`. Returns a JSON array of tickets.
 
-```json
-{
-  "tickets": [
-    {
-      "ticket_id": "TKT-9f2c3e",
-      "customer_email": "alice@example.com",
-      "raw_message": "I was charged twice...",
-      "category": "refund",
-      "priority": "high",
-      "status": "pending_approval",
-      "created_at": "2026-08-03T10:15:00Z",
-      "updated_at": "2026-08-03T10:15:03Z"
-    }
-  ],
-  "total": 1
-}
-```
+Statuses: `pending`, `waiting_approval`, `escalated`, `approved`, `sent`, `error`.
 
-### `GET /api/v1/tickets/{ticket_id}` — Get ticket details
+### `GET /api/v1/tickets/{ticket_id}` — Ticket details
 
-Returns the full ticket including the latest agent results (`intent_result`,
-`knowledge_result`, `priority_result`, etc.), the generated draft (`response_result`),
-and `agent_logs`.
+Includes `intent_result`, `priority_result`, `knowledge_result` (citations and whether
+they were verified), `policy_result`, `decision_result`, `response_result` and
+`agent_logs`.
 
 ### `GET /api/v1/tickets/{ticket_id}/status` — Poll status
 
-```json
-{ "ticket_id": "TKT-9f2c3e", "status": "waiting_approval" }
-```
-
-The UI polls this endpoint while the workflow runs.
+Returns the cached workflow state, or the ticket record when there is no cache.
 
 ---
 
 ## Approvals
 
-### `GET /api/v1/approvals/pending` — List pending approvals
+### `GET /api/v1/approvals/pending`
 
-Returns all tickets in `waiting_approval` status, each with its draft and reasoning:
+Tickets in `waiting_approval` or `escalated`, each with `ticket_id`, `customer_email`,
+`category`, `priority`, `draft_response`, `subject`, `channel`, `decision`, `reasoning`
+and `created_at`.
 
-```json
-[
-  {
-    "ticket_id": "TKT-9f2c3e",
-    "customer_email": "alice@example.com",
-    "category": "refund",
-    "priority": "high",
-    "draft_response": "Dear Alice, ...",
-    "subject": "Re: refund support request",
-    "channel": "api",
-    "decision": "human_review",
-    "reasoning": "Refund request outside self-serve window",
-    "created_at": "2026-08-03T10:15:03Z"
-  }
-]
-```
-
-Both approve and reject share one request body (`ApprovalRequest`):
+### `POST /api/v1/approvals/{ticket_id}/approve`
 
 ```json
-{
-  "approved": true,
-  "notes": "optional approver notes",
-  "modified_response": "optional edited reply before sending"
-}
+{ "ticket_id": "TKT-1A2B3C4D", "approved": true, "notes": "", "modified_response": null }
 ```
 
-### `POST /api/v1/approvals/{ticket_id}/approve` — Approve & send
+`modified_response` replaces the draft. Only Gmail tickets are actually delivered; the
+response's `sent` field says which happened, and `status` is `sent` or `approved`.
+`400` if the ticket is not awaiting approval.
 
-`approved` must be `true`. If `modified_response` is provided, it replaces the draft
-body before delivery. Delivery happens via the ticket's channel: **Gmail** (if
-`channel: gmail` and OAuth is configured), **Slack** (if `channel: slack`), otherwise
-the ticket is marked approved/sent without external delivery (the `sent` field tells
-you which).
+### `POST /api/v1/approvals/{ticket_id}/reject`
 
-```json
-{
-  "ticket_id": "TKT-9f2c3e",
-  "status": "sent",
-  "sent": true
-}
-```
-
-Status is `sent` when delivery succeeded, `approved` when it did not.
-
-### `POST /api/v1/approvals/{ticket_id}/reject` — Reject
-
-`approved` must be `false`. The ticket returns to `waiting_approval` with the notes
-stored, so the team can review and revise the draft.
-
-```json
-{
-  "ticket_id": "TKT-9f2c3e",
-  "status": "waiting_approval",
-  "notes": "We need more detail about the second charge"
-}
-```
+Same body with `approved: false`. The notes are stored and the ticket stays in the queue.
 
 ---
 
@@ -187,62 +121,34 @@ stored, so the team can review and revise the draft.
 ### `POST /api/v1/knowledge/ingest` — Add a document
 
 ```json
-{
-  "title": "Refund Policy",
-  "content": "Customers may request a refund within 30 days...",
-  "source": "internal-wiki",
-  "category": "refund"
-}
+{ "title": "Refund Policy", "content": "...", "source": "policy", "tags": ["refund"] }
 ```
 
-Chunks and embeds the content into ChromaDB and records a `KnowledgeDocument` row.
-Returns `201` with a `doc_id`.
+Returns `201` with `doc_id`. Re-ingesting a title replaces its chunks.
 
-### `GET /api/v1/knowledge/search` — Semantic search
+### `GET /api/v1/knowledge/search?q=...&n=5` — Hybrid search
 
-```http
-GET /api/v1/knowledge/search?q=how do I reset my password?&n=3
-```
+BM25 and embeddings with rank fusion (no LLM reranking). `q` needs at least 3
+characters; `n` is 1–20. Each result has `id`, `title`, `content`, `source`, `score`
+and `relevance`.
 
-| Param | Type | Default | Notes                          |
-| ----- | ---- | ------- | ------------------------------ |
-| `q`   | str  | —       | Required, min length 3         |
-| `n`   | int  | 5       | Result count, 1–20             |
+### `GET /api/v1/knowledge/documents`
 
-Returns ranked chunks with scores:
+Array of `id`, `title`, `source`, `tags`, `created_at`.
 
-```json
-{
-  "query": "how do I reset my password?",
-  "results": [ { "text": "...", "score": 0.82, "document": "Password Reset Guide" } ],
-  "count": 3
-}
-```
+### `DELETE /api/v1/knowledge/{id}`
 
-### `GET /api/v1/knowledge/documents` — List documents
-
-Query param `limit` (default 50, max 200):
-
-```json
-{ "documents": [ { "id": "d-1", "title": "Refund Policy", "source": "internal-wiki" } ] }
-```
-
-### `DELETE /api/v1/knowledge/{document_id}` — Delete a document
-
-Removes the document metadata and its chunks from the vector store. `200` on success,
-`404` if not found.
+Removes the record and its chunks. `204`, or `404`.
 
 ---
 
 ## File Ingestion
 
-### `POST /api/v1/ingest/file` — Upload a document file
+### `POST /api/v1/ingest/file`
 
-`multipart/form-data` with one `file` field. Supported: **PDF, DOCX, TXT, Markdown,
-HTML**. Maximum size: **10 MB** (returns `413` if larger).
-
-Returns `201` with the parsed document ready for the knowledge base, or `400`/`422` on
-unsupported or unreadable files.
+`multipart/form-data` with `file` and `title`, plus optional `source` and `tags`
+(comma-separated). PDF, DOCX, TXT, Markdown or HTML up to 10 MB. Returns `201`; `413`
+too large, `415` unsupported type, `400` if no text could be extracted.
 
 ---
 
@@ -259,7 +165,7 @@ Returns all customers, newest first:
     "email": "alice@example.com",
     "name": "Alice",
     "is_vip": true,
-    "subscription_tier": "vip",
+    "subscription_tier": "enterprise",
     "lifetime_value": 2500,
     "created_at": "2026-08-03T09:00:00Z"
   }
@@ -270,14 +176,14 @@ Returns all customers, newest first:
 
 ```json
 [
-  { "ticket_id": "TKT-9f2c3e", "category": "refund", "priority": "high", "status": "pending_approval", "created_at": "..." }
+  { "ticket_id": "TKT-9f2c3e", "category": "refund", "priority": "high", "status": "waiting_approval", "created_at": "..." }
 ]
 ```
 
 ### `PATCH /api/v1/customers/{email}` — Update customer
 
 ```json
-{ "is_vip": true, "subscription_tier": "vip", "lifetime_value": 2500 }
+{ "is_vip": true, "subscription_tier": "enterprise", "lifetime_value": 2500 }
 ```
 
 ---
@@ -292,7 +198,8 @@ The global exception handler returns a consistent error shape:
 }
 ```
 
-- `400` — request validation failed
+- `400` — the action is not allowed in the ticket's current state
+- `422` — request validation failed
 - `404` — resource not found
 - `413` — file too large
 - `429` — rate limited

@@ -16,7 +16,9 @@ Configuration:
 from __future__ import annotations
 
 import os
+import re
 import time
+import uuid
 from typing import Any, Optional
 
 import pandas as pd
@@ -27,6 +29,8 @@ import streamlit as st
 # Allow the backend URL to be injected at runtime (docker-compose sets this).
 # Falls back to localhost for local development.
 API_BASE = os.getenv("API_BASE", "http://localhost:8080/api/v1").rstrip("/")
+# A public demo has no logins, so each browser session only sees what it created.
+HOSTED_DEMO = os.getenv("HOSTED_DEMO") == "1"
 
 st.set_page_config(
     page_title="AI Support Ops Center",
@@ -35,39 +39,8 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ─── Custom CSS ──────────────────────────────────────────────────────────────
-st.markdown(
-    """
-<style>
-.metric-card {
-    background: #1E1E2E;
-    border-radius: 12px;
-    padding: 20px;
-    border-left: 4px solid #7C3AED;
-}
-.priority-critical { color: #EF4444; font-weight: bold; }
-.priority-high { color: #F97316; font-weight: bold; }
-.priority-medium { color: #EAB308; font-weight: bold; }
-.priority-low { color: #22C55E; font-weight: bold; }
-.status-badge {
-    display: inline-block;
-    padding: 2px 10px;
-    border-radius: 20px;
-    font-size: 0.8em;
-    font-weight: bold;
-}
-.agent-log-entry {
-    background: #1a1a2e;
-    border-radius: 6px;
-    padding: 8px 12px;
-    margin: 4px 0;
-    font-size: 0.85em;
-}
-</style>
-""",
-    unsafe_allow_html=True,
-)
-
+# Warm palette that matches the cream and red theme.
+CHART_COLOURS = ["#8E1F18", "#C0392B", "#D9822B", "#E3B04B", "#8A8F4A", "#A65D57", "#6B3A2E", "#E8B4A0"]
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -117,19 +90,6 @@ def priority_badge(p: str) -> str:
     return f"{colours.get(p, '⚪')} {p.upper() if p else '—'}"
 
 
-def status_colour(s: str) -> str:
-    colours = {
-        "pending": "#6B7280",
-        "in_progress": "#3B82F6",
-        "waiting_approval": "#F59E0B",
-        "approved": "#10B981",
-        "sent": "#10B981",
-        "escalated": "#EF4444",
-        "error": "#EF4444",
-    }
-    return colours.get(s, "#9CA3AF")
-
-
 def poll_ticket(ticket_id: str, max_wait: int = 120) -> dict | None:
     """Poll ticket status until processing completes or timeout."""
     progress = st.progress(0, text="🤖 Agents processing your ticket...")
@@ -151,6 +111,46 @@ def poll_ticket(ticket_id: str, max_wait: int = 120) -> dict | None:
     return None
 
 
+# ─── Visitor privacy (hosted demo) ───────────────────────────────────────────
+# The customer email is tagged with a random session id before it is stored, so
+# tickets, customer records and the history the agents read stay per visitor.
+
+def visitor_tag() -> str:
+    return "+v-" + st.session_state.setdefault("visitor_id", uuid.uuid4().hex)
+
+
+def scoped(email: str) -> str:
+    if not HOSTED_DEMO:
+        return email
+    name, _, domain = email.strip().partition("@")
+    return f"{name}{visitor_tag()}@{domain or 'example.com'}"
+
+
+def own(rows: list, key: str = "customer_email") -> list:
+    """This visitor's rows, shown without the tag. Everything, outside the demo."""
+    if not HOSTED_DEMO:
+        return rows
+    tag = visitor_tag() + "@"
+    return [{**r, key: r[key].replace(visitor_tag(), "")} for r in rows if tag in r.get(key, "")]
+
+
+def without_tags(value):
+    """Strip the tag from anything shown to the visitor."""
+    if isinstance(value, str):
+        return re.sub(r"\+v-[0-9a-f]{32}", "", value)
+    if isinstance(value, dict):
+        return {k: without_tags(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [without_tags(v) for v in value]
+    return value
+
+
+def is_own_ticket(ticket_id: str) -> bool:
+    if not HOSTED_DEMO:
+        return True
+    return ticket_id in {t["ticket_id"] for t in own(get_tickets_cached())}
+
+
 # ─── Sidebar ─────────────────────────────────────────────────────────────────
 
 with st.sidebar:
@@ -158,10 +158,10 @@ with st.sidebar:
     st.caption("AI Operations Center")
     st.divider()
 
-    pending = get_pending_approvals_cached()
+    pending = own(get_pending_approvals_cached())
     st.metric("Pending Approvals", len(pending))
 
-    all_tickets = get_tickets_cached()
+    all_tickets = own(get_tickets_cached())
     df_all = pd.DataFrame(all_tickets) if all_tickets else pd.DataFrame()
 
     if not df_all.empty:
@@ -182,6 +182,7 @@ def _render_ticket_result(result: dict):
     """Render full ticket processing result."""
     st.divider()
     st.subheader("🤖 Agent Processing Results")
+    result = without_tags(result)
 
     # Summary row
     c1, c2, c3, c4 = st.columns(4)
@@ -204,19 +205,29 @@ def _render_ticket_result(result: dict):
         else:
             st.success("✅ This response can be sent automatically.")
 
+    knowledge = result.get("knowledge_result") or {}
+    if dr.get("reasoning"):
+        st.info(dr["reasoning"])
+    if knowledge.get("citations"):
+        label = "verified" if knowledge.get("citations_verified") else "NOT verified"
+        with st.expander(f"📎 Citations ({label})"):
+            for citation in knowledge["citations"]:
+                st.markdown(f"> {citation.get('quote', '')}")
+                st.caption(citation.get("passage_id", ""))
+            for problem in knowledge.get("citation_problems", []):
+                st.error(problem)
+
     # Agent logs accordion
     with st.expander("🔍 Agent Execution Trace"):
         for log_entry in result.get("agent_logs") or []:
             agent = log_entry.get("agent", "unknown")
             icon = {
-                "dispatcher": "📡",
-                "intent": "🧠",
-                "knowledge": "📚",
-                "priority": "⚡",
-                "policy": "📋",
-                "customer_history": "👤",
+                "context": "👤",
+                "triage": "🧠",
+                "retrieval": "📚",
+                "resolution": "✍️",
+                "verification": "📎",
                 "decision": "🎯",
-                "response": "✍️",
             }.get(agent, "🔧")
             cols = st.columns([1, 5])
             cols[0].markdown(f"**{icon} {agent}**")
@@ -242,6 +253,10 @@ tabs = st.tabs([
 with tabs[0]:
     st.header("Submit Support Ticket")
     st.caption("Simulate an inbound support request through all AI agents")
+    if os.getenv("HOSTED_DEMO") == "1":
+        st.info("Public demo: you only see the tickets you create, and reloading the page "
+                "starts afresh. Your text goes to an AI provider, so don't enter real "
+                "personal details.")
 
     col1, col2 = st.columns([2, 1])
     with col1:
@@ -253,33 +268,29 @@ with tabs[0]:
             ["api", "gmail", "slack", "whatsapp", "website", "form"],
         )
 
+    scenarios = {
+        "💳 Billing": "I was charged $199 twice this month! I need an explanation.",
+        "🐛 Technical": "Your API keeps returning 429 Too Many Requests. What are the limits?",
+        "💰 Refund": "I signed up 15 days ago and want a refund.",
+        "🔐 Security": "I think someone has accessed my account without my permission.",
+        "❓ Password": "I forgot my password. How do I reset it?",
+    }
+
+    def use_scenario(text: str) -> None:
+        st.session_state["message"] = text
+
+    st.subheader("📝 Quick Test Scenarios")
+    cols = st.columns(len(scenarios))
+    for col, (label, text) in zip(cols, scenarios.items()):
+        col.button(label, on_click=use_scenario, args=(text,), use_container_width=True)
+
+    st.session_state.setdefault("message", scenarios["❓ Password"])
     message = st.text_area(
         "Support Message",
         height=180,
         placeholder="Type the customer's support message here...",
-        value="I was charged twice this month for my subscription. "
-              "This is really frustrating and I need a full refund immediately. "
-              "My order number is ORD-2024-8823.",
+        key="message",
     )
-
-    # Quick test scenarios
-    st.subheader("📝 Quick Test Scenarios")
-    scenarios = {
-        "💳 Billing Complaint": "I was charged $199 twice this month! This is unacceptable. I need an immediate refund and explanation. My account is premium@corp.com",
-        "🐛 Technical Bug": "Your API keeps returning 500 errors when I POST to /v1/users. It worked fine last week. Here's my error: {'error': 'internal server error', 'code': 500}",
-        "💰 Refund Request": "I want to cancel my subscription and get a refund for the current month. I signed up 15 days ago and haven't used the product at all.",
-        "🔐 Security Issue": "I think someone has accessed my account without my permission. I see login attempts from locations I've never been to. This is urgent!",
-        "❓ Password Reset": "I forgot my password and the reset email is not arriving. I've checked spam. My email is user@test.com",
-    }
-
-    cols = st.columns(len(scenarios))
-    for col, (label, text) in zip(cols, scenarios.items()):
-        if col.button(label, use_container_width=True):
-            st.session_state["quick_message"] = text
-
-    if "quick_message" in st.session_state:
-        message = st.session_state.pop("quick_message")
-        st.rerun()
 
     if st.button("🚀 Submit Ticket", type="primary", use_container_width=True):
         if not message.strip():
@@ -287,16 +298,16 @@ with tabs[0]:
         else:
             payload = {
                 "raw_message": message,
-                "customer_email": customer_email,
+                "customer_email": scoped(customer_email),
                 "customer_name": customer_name,
                 "channel": channel,
-                "attachments": [],
             }
             with st.spinner("Submitting..."):
                 resp = api_post("/tickets", payload)
 
             if resp:
                 ticket_id = resp["ticket_id"]
+                st.session_state["last_ticket"] = ticket_id
                 st.success(f"Ticket created: **{ticket_id}**")
 
                 result = poll_ticket(ticket_id)
@@ -306,13 +317,27 @@ with tabs[0]:
                     st.warning("Processing is taking longer than expected. Check the queue.")
 
 
+    st.divider()
+    st.subheader("💬 Customer follow-up")
+    st.caption("Continue an existing ticket. The agents see the earlier messages.")
+    follow_id = st.text_input("Ticket ID", value=st.session_state.get("last_ticket", ""))
+    follow_text = st.text_area("Follow-up message", key="follow_up")
+    if st.button("Send follow-up") and follow_id and follow_text.strip():
+        if not is_own_ticket(follow_id):
+            st.error("Ticket not found among the ones you created.")
+        elif api_post(f"/tickets/{follow_id}/messages", {"message": follow_text}):
+            result = poll_ticket(follow_id)
+            if result:
+                _render_ticket_result(result)
+
+
 # ════════════════════════════════════════════════════════════════
 # TAB 2 — Approval Queue
 # ════════════════════════════════════════════════════════════════
 with tabs[1]:
     st.header("🎯 Human Approval Queue")
 
-    pending_list = get_pending_approvals_cached()
+    pending_list = own(get_pending_approvals_cached())
 
     if not pending_list:
         st.info("✅ No tickets awaiting approval. Great job, team!")
@@ -400,7 +425,7 @@ with tabs[2]:
                     values="Count",
                     names="Category",
                     title="Tickets by Category",
-                    color_discrete_sequence=px.colors.qualitative.Set3,
+                    color_discrete_sequence=CHART_COLOURS,
                 )
                 st.plotly_chart(fig, use_container_width=True)
 
@@ -409,10 +434,10 @@ with tabs[2]:
                 pri_counts = df_all["priority"].value_counts().reset_index()
                 pri_counts.columns = ["Priority", "Count"]
                 colour_map = {
-                    "critical": "#EF4444",
-                    "high": "#F97316",
-                    "medium": "#EAB308",
-                    "low": "#22C55E",
+                    "critical": "#7F1710",
+                    "high": "#C0392B",
+                    "medium": "#D9822B",
+                    "low": "#8A8F4A",
                 }
                 fig2 = px.bar(
                     pri_counts,
@@ -433,7 +458,7 @@ with tabs[2]:
                 y="Count",
                 title="Ticket Status Distribution",
                 color="Count",
-                color_continuous_scale="Viridis",
+                color_continuous_scale=["#E8B4A0", "#8E1F18"],
             )
             st.plotly_chart(fig3, use_container_width=True)
 
@@ -452,49 +477,53 @@ with tabs[3]:
     sub1, sub2 = st.tabs(["Add Document", "Search & Browse"])
 
     with sub1:
-        st.subheader("Add Document")
-        mode = st.radio("Input mode", ["Text", "File Upload"], horizontal=True)
+        if HOSTED_DEMO:
+            st.info("Adding documents is turned off in the public demo, because every "
+                    "visitor shares the knowledge base. Search it in the next tab.")
+        else:
+            st.subheader("Add Document")
+            mode = st.radio("Input mode", ["Text", "File Upload"], horizontal=True)
 
-        if mode == "Text":
-            title = st.text_input("Document Title")
-            source = st.selectbox("Source", ["faq", "policy", "documentation", "sales", "manual"])
-            tags_input = st.text_input("Tags (comma-separated)", placeholder="billing, refund, policy")
-            content = st.text_area("Content", height=300)
+            if mode == "Text":
+                title = st.text_input("Document Title")
+                source = st.selectbox("Source", ["faq", "policy", "documentation", "sales", "manual"])
+                tags_input = st.text_input("Tags (comma-separated)", placeholder="billing, refund, policy")
+                content = st.text_area("Content", height=300)
 
-            if st.button("📤 Ingest Document", type="primary"):
-                if title and content:
-                    result = api_post(
-                        "/knowledge/ingest",
-                        {
-                            "title": title,
-                            "content": content,
-                            "source": source,
-                            "tags": [t.strip() for t in tags_input.split(",") if t.strip()],
-                        },
-                    )
-                    if result:
-                        st.success(f"Document '{title}' ingested successfully!")
-                else:
-                    st.warning("Please provide a title and content.")
-
-        else:  # File upload
-            title = st.text_input("Document Title")
-            source = st.selectbox("Source", ["faq", "policy", "documentation", "manual"])
-            tags_input = st.text_input("Tags (comma-separated)")
-            uploaded = st.file_uploader("Upload file", type=["pdf", "txt", "docx", "md"])
-
-            if st.button("📤 Upload & Ingest", type="primary") and uploaded:
-                import requests as req
-                files = {"file": (uploaded.name, uploaded.getvalue(), uploaded.type)}
-                data = {"title": title or uploaded.name, "source": source, "tags": tags_input}
-                try:
-                    r = req.post(f"{API_BASE}/ingest/file", files=files, data=data, timeout=60)
-                    if r.ok:
-                        st.success(f"File ingested: {r.json()}")
+                if st.button("📤 Ingest Document", type="primary"):
+                    if title and content:
+                        result = api_post(
+                            "/knowledge/ingest",
+                            {
+                                "title": title,
+                                "content": content,
+                                "source": source,
+                                "tags": [t.strip() for t in tags_input.split(",") if t.strip()],
+                            },
+                        )
+                        if result:
+                            st.success(f"Document '{title}' ingested successfully!")
                     else:
-                        st.error(f"Error: {r.text}")
-                except Exception as e:
-                    st.error(str(e))
+                        st.warning("Please provide a title and content.")
+
+            else:  # File upload
+                title = st.text_input("Document Title")
+                source = st.selectbox("Source", ["faq", "policy", "documentation", "manual"])
+                tags_input = st.text_input("Tags (comma-separated)")
+                uploaded = st.file_uploader("Upload file", type=["pdf", "txt", "docx", "md"])
+
+                if st.button("📤 Upload & Ingest", type="primary") and uploaded:
+                    import requests as req
+                    files = {"file": (uploaded.name, uploaded.getvalue(), uploaded.type)}
+                    data = {"title": title or uploaded.name, "source": source, "tags": tags_input}
+                    try:
+                        r = req.post(f"{API_BASE}/ingest/file", files=files, data=data, timeout=60)
+                        if r.ok:
+                            st.success(f"File ingested: {r.json()}")
+                        else:
+                            st.error(f"Error: {r.text}")
+                    except Exception as e:
+                        st.error(str(e))
 
     with sub2:
         st.subheader("Semantic Search")
@@ -525,7 +554,7 @@ with tabs[3]:
 with tabs[4]:
     st.header("👥 Customer Management")
 
-    customers = get_customers_cached()
+    customers = own(get_customers_cached(), key="email")
     if customers:
         df_cust = pd.DataFrame(customers)
         st.dataframe(df_cust, use_container_width=True)
@@ -533,7 +562,7 @@ with tabs[4]:
         st.subheader("Customer History")
         email = st.text_input("Enter customer email to view ticket history")
         if email:
-            history = api_get(f"/customers/{email}/tickets")
+            history = without_tags(api_get(f"/customers/{scoped(email)}/tickets"))
             if history:
                 st.dataframe(pd.DataFrame(history), use_container_width=True)
             else:
@@ -548,7 +577,7 @@ with tabs[4]:
 
         if st.button("Update Customer"):
             result = requests.patch(
-                f"{API_BASE}/customers/{upd_email}",
+                f"{API_BASE}/customers/{scoped(upd_email)}",
                 json={"is_vip": is_vip, "subscription_tier": tier, "lifetime_value": ltv},
                 timeout=10,
             )
@@ -557,4 +586,4 @@ with tabs[4]:
                 st.success("Customer updated!")
                 st.rerun()
     else:
-        st.info("No customers yet.")
+        st.info("No customers yet. Submit a ticket first." if HOSTED_DEMO else "No customers yet.")

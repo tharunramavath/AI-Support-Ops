@@ -10,7 +10,7 @@ import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agents.knowledge_agent import ingest_document
+from retrieval.store import ingest_document
 from db.database import KnowledgeDocument, get_db
 
 log = structlog.get_logger(__name__)

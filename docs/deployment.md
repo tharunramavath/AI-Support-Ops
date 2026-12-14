@@ -5,6 +5,15 @@ and a launch checklist.
 
 ---
 
+## Single-process hosting
+
+To host a demo without Docker, use `streamlit_app.py` on Streamlit Community Cloud. See
+[the README](../README.md#hosting-on-streamlit-community-cloud-no-docker). The API is not
+reachable from outside in that setup. There is no login: each browser session sees only what
+it created, so use it for demos only.
+
+---
+
 ## Infrastructure
 
 ### Docker Compose (recommended for most deployments)
@@ -16,7 +25,7 @@ The compose file defines five services:
 | `chromadb`     | `chromadb/chroma:latest`  | Vector store                     | TCP `:8000`           |
 | `redis`        | `redis:7-alpine`          | Cache / dedup / rate limiting    | `redis-cli ping`      |
 | `api`          | built from `docker/Dockerfile.api` | FastAPI backend          | `GET /health/ready`   |
-| `ui`           | built from `docker/Dockerfile.ui`  | Streamlit operations center | —              |
+| `streamlit`    | built from `docker/Dockerfile.ui`  | Streamlit operations center | —              |
 | `gmail_poller` | built from `api` image    | Polls Gmail inbox                | — (compose profile)   |
 
 ```bash
@@ -43,12 +52,11 @@ Both Dockerfiles:
 
 - Base: `python:3.11-slim`
 - Install `requirements.txt` in a cached layer
-- Copy code, set `HF_HOME=/app/.cache/huggingface`, pre-download the embedding model
+- The API image also pre-downloads the embedding model (`HF_HOME=/app/.cache/huggingface`)
 - Run as **non-root** `appuser` (UID 1001)
 
-The `model_cache` volume persists downloaded HuggingFace models so restarts don't
-re-download (currently only used by the UI image, which needs the model for local
-queries if the API is unreachable).
+The `model_cache` volume keeps the embedding model for the API and poller containers.
+The UI image only installs UI packages.
 
 ### Without Docker
 
@@ -57,7 +65,6 @@ make venv && make install        # local venv + pip install
 make infra                       # docker compose up chromadb redis -d
 make dev-api &                   # uvicorn api.main:app --reload --port 8080
 make dev-ui &                    # streamlit run ui/app.py
-make seed                        # seed knowledge base
 ```
 
 ---
@@ -70,14 +77,8 @@ All configuration comes from environment variables (see `.env.example`). In prod
 2. Use a **secret manager** (Vault, AWS Secrets Manager, GCP Secret Manager) and inject
    the values as real environment variables rather than a committed file.
 3. Required secrets:
-   - `GEMINI_API_KEY` **or** `GROQ_API_KEY` (whichever provider you enable)
-   - `API_SECRET_KEY` — **must** be set to a long random value (see Authentication)
+   - `GROQ_API_KEY` (or `GEMINI_API_KEY` if you switch provider)
    - Gmail/Slack credentials only if you use those channels
-
-```bash
-# Generate a strong API key
-python -c "import secrets; print(secrets.token_urlsafe(48))"
-```
 
 ---
 
@@ -86,8 +87,8 @@ python -c "import secrets; print(secrets.token_urlsafe(48))"
 The API ships **without** auth so it's easy to prototype. Before any public exposure,
 add one of these (in `api/main.py` or a new middleware):
 
-- **API-key header**: reject requests without a valid `X-API-Key` matching
-  `API_SECRET_KEY`.
+- **API-key header**: reject requests without a valid `X-API-Key` matching a secret you
+  configure.
 - **OAuth2/JWT**: protect `/api/v1/approvals/*` at minimum — the approval endpoints
   must never be reachable by anonymous users.
 
@@ -104,8 +105,8 @@ PostgreSQL:
 DATABASE_URL=postgresql+asyncpg://support:support@postgres:5432/support_ops
 ```
 
-- The **Customer History agent** converts async URLs to sync automatically
-  (`+asyncpg:` → `+psycopg2:`), so no code changes are needed.
+- The customer lookup converts async URLs to sync automatically
+  (`+asyncpg:` → `+psycopg2:`). Add `asyncpg` and `psycopg2-binary` to `requirements.txt`.
 - Add a `postgres` service to compose and a `data` volume for persistence.
 - Run schema creation once: `python -c "import asyncio; from db.database import init_db; asyncio.run(init_db())"`.
 
@@ -116,7 +117,7 @@ DATABASE_URL=postgresql+asyncpg://support:support@postgres:5432/support_ops
 | Dimension        | Guidance                                                              |
 | ---------------- | --------------------------------------------------------------------- |
 | API workers      | Set `--workers` (default 2). The event loop is never blocked by agents (they run in a thread pool). |
-| Specialist agents| Parallelised 5-way per ticket already; CPU-bound agent work scales with API replicas. |
+| LLM quota        | The free Groq tier allows about 8,000 tokens per minute per model, a few tickets per minute. |
 | Embeddings       | The embedding model loads once per process (cached). Keep replicas modest; each holds the model in RAM (~90 MB). |
 | Redis            | Single instance suffices for cache/dedup/rate limits at small scale.  |
 | ChromaDB         | Single instance fine; use the persistent HTTP client mode at scale.   |
@@ -127,18 +128,18 @@ DATABASE_URL=postgresql+asyncpg://support:support@postgres:5432/support_ops
 ## Production Hardening Checklist
 
 - [ ] Secrets in a secret manager, not `.env` in the repo
-- [ ] `API_SECRET_KEY` set; auth middleware enabled
+- [ ] Auth middleware added and enabled
 - [ ] `ALLOWED_ORIGINS` restricted to your real UI domains
 - [ ] `LOG_FORMAT=json` and log shipping (stdout → central collector)
 - [ ] Langfuse keys configured for tracing
 - [ ] PostgreSQL instead of SQLite (if expected concurrency is high)
 - [ ] HTTPS termination (reverse proxy / ingress) in front of API and UI
-- [ ] Rate limits tuned (`MAX_PER_HOUR` in `db/cache.py`)
+- [ ] Rate limits tuned (`max_per_hour` in `db/cache.py`)
 - [ ] `config/policies.yaml` reviewed against your actual SLAs
 - [ ] Backups scheduled for `data/` volume and `chroma_data` volume
 - [ ] Non-root images confirmed (`docker run --user 1001` works)
 - [ ] `/health/ready` wired into your orchestrator's readiness gate
-- [ ] Eval suite (`tests/eval/`) run before a major prompt change
+- [ ] Evaluation (`scripts/evaluate.py`) run before a major prompt change
 - [ ] Gmail poller in a separate process/profile, with its own health check
 
 ---

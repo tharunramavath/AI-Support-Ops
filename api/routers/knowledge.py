@@ -13,8 +13,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agents.knowledge_agent import delete_document as delete_vector_document
-from agents.knowledge_agent import ingest_document, retrieve_context
+from retrieval.search import search
+from retrieval.store import delete_document as delete_vector_document
+from retrieval.store import ingest_document
 from agents.models import KnowledgeDocumentIn
 from db.database import KnowledgeDocument, get_db
 
@@ -62,7 +63,8 @@ async def search_knowledge(
 ):
     """Search the knowledge base using semantic similarity."""
     try:
-        results = await asyncio.to_thread(retrieve_context, q, n_results=n)
+        chunks = await asyncio.to_thread(search, q, k=n, mode="hybrid")
+        results = [{**c.as_dict(), "relevance": c.score} for c in chunks]
         return {"query": q, "results": results, "count": len(results)}
     except Exception as exc:
         raise HTTPException(500, detail=str(exc)) from exc

@@ -6,20 +6,23 @@ GET  /approvals/pending              — List tickets awaiting approval
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.models import ApprovalRequest
 from agents.tools.gmail_tool import send_reply as gmail_send
 from db.cache import cache_ticket_state, get_ticket_state
-from db.database import Ticket, get_db
+from db.database import Ticket, TicketMessage, get_db
 
 log = structlog.get_logger(__name__)
 router = APIRouter()
+
+REVIEWABLE = ("waiting_approval", "escalated")
 
 
 @router.get("/pending")
@@ -27,7 +30,7 @@ async def list_pending_approvals(db: AsyncSession = Depends(get_db)):
     """List all tickets awaiting human approval."""
     result = await db.execute(
         select(Ticket)
-        .where(Ticket.status == "waiting_approval")
+        .where(Ticket.status.in_(REVIEWABLE))
         .order_by(Ticket.created_at.desc())
     )
     tickets = result.scalars().all()
@@ -59,8 +62,17 @@ async def approve_ticket(
     ticket = result.scalar_one_or_none()
     if not ticket:
         raise HTTPException(404, detail="Ticket not found")
-    if ticket.status not in ("waiting_approval", "in_progress"):
-        raise HTTPException(400, detail=f"Ticket status is {ticket.status}, cannot approve")
+    previous_status = ticket.status
+    # Claim the ticket in one statement, and commit before sending, so that two
+    # approvals arriving together cannot both deliver the reply.
+    claimed = await db.execute(
+        update(Ticket)
+        .where(Ticket.ticket_id == ticket_id, Ticket.status.in_(REVIEWABLE))
+        .values(status="approved")
+    )
+    if claimed.rowcount != 1:
+        raise HTTPException(400, detail="Ticket is not awaiting approval, cannot approve")
+    await db.commit()
 
     response_result = ticket.response_result or {}
     final_body = payload.modified_response or response_result.get("body", "")
@@ -72,11 +84,22 @@ async def approve_ticket(
     # `final_sent` reflects the truth for the UI.
     sent = False
     if channel == "gmail":
-        sent = gmail_send(
-            to_email=ticket.customer_email,
-            subject=subject,
-            body=final_body,
-        )
+        try:
+            sent = await asyncio.to_thread(
+                gmail_send,
+                to_email=ticket.customer_email,
+                subject=subject,
+                body=final_body,
+            )
+        except Exception:
+            # Nothing was delivered: put the ticket back in the queue.
+            await db.execute(
+                update(Ticket)
+                .where(Ticket.ticket_id == ticket_id)
+                .values(status=previous_status)
+            )
+            await db.commit()
+            raise
     elif channel == "slack":
         # We don't store the customer's Slack channel/thread for API-ingested
         # tickets, so there is no real delivery target here. Using the email
@@ -104,6 +127,7 @@ async def approve_ticket(
     ticket.status = "sent" if sent else "approved"
     if payload.modified_response:
         ticket.response_result = {**response_result, "body": final_body}
+    db.add(TicketMessage(ticket_id=ticket_id, role="agent", content=final_body))
 
     await db.commit()
     # Preserve the rich cached state (response/decision details) so the UI
@@ -136,16 +160,21 @@ async def reject_ticket(
     if not ticket:
         raise HTTPException(404, detail="Ticket not found")
 
-    ticket.human_approved = False
-    ticket.approval_notes = payload.notes
-    ticket.status = "waiting_approval"
+    # One statement, so a reply that is being sent cannot also be marked rejected.
+    rejected = await db.execute(
+        update(Ticket)
+        .where(Ticket.ticket_id == ticket_id, Ticket.status.in_(REVIEWABLE))
+        .values(human_approved=False, approval_notes=payload.notes)
+    )
+    if rejected.rowcount != 1:
+        raise HTTPException(400, detail="Ticket is not awaiting approval, cannot reject")
 
     await db.commit()
     cached = await get_ticket_state(ticket_id) or {}
     cached.update(
         {
             "ticket_id": ticket_id,
-            "status": "waiting_approval",
+            "status": ticket.status,
             "human_approved": False,
             "approval_notes": payload.notes,
         }
@@ -153,4 +182,4 @@ async def reject_ticket(
     await cache_ticket_state(ticket_id, cached)
 
     log.info("ticket_rejected", ticket_id=ticket_id, notes=payload.notes)
-    return {"ticket_id": ticket_id, "status": "waiting_approval", "notes": payload.notes}
+    return {"ticket_id": ticket_id, "status": ticket.status, "notes": payload.notes}

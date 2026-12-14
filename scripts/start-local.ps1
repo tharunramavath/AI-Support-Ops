@@ -87,7 +87,7 @@ $apiOk = $false
 while ((Get-Date) -lt $deadline) {
     if (-not $chromaOk) {
         try {
-            $null = Invoke-RestMethod -Uri "http://127.0.0.1:$ChromaPort/api/v1/heartbeat" -TimeoutSec 2
+            $null = Invoke-RestMethod -Uri "http://127.0.0.1:$ChromaPort/api/v2/heartbeat" -TimeoutSec 2
             $chromaOk = $true
             Write-Host "[chromadb] ready on $ChromaPort" -ForegroundColor Green
         } catch {}

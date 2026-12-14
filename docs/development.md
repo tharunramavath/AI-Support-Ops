@@ -41,63 +41,40 @@ tickets to http://localhost:8080/docs immediately.
 ## Code Layout
 
 ```
-agents/          # LangGraph agents + prompts + tools
-  ├── graph.py          # workflow orchestration
-  ├── llm_factory.py    # LLM construction + provider fallback
-  ├── models.py         # Pydantic models, enums, SupportState
-  ├── prompts/          # system/human prompt files
-  ├── tools/            # gmail_client, slack_client
-  └── <name>_agent.py   # one file per agent
-api/             # FastAPI app (main.py, routers/)
-config/          # pydantic-settings, logging, policies.yaml
-db/              # SQLAlchemy models/engine, Redis cache
-docs/            # this documentation
-monitoring/      # Langfuse tracing
-scripts/         # gmail_poller, seed_knowledge
-tests/           # unit/ integration/ eval/
-ui/              # Streamlit app
+agents/       graph.py, nodes.py (steps), policy.py (rules), citations.py, llm.py,
+              models.py, prompts/, tools/ (gmail_tool.py, slack_tool.py)
+retrieval/    chunking.py, bm25.py, store.py, search.py
+kb/           knowledge base documents
+api/          FastAPI app (main.py, routers/)
+config/       settings, logging, policies.yaml
+db/           SQLAlchemy models, Redis cache
+eval/         evaluation set and last results
+scripts/      evaluate.py, gmail_poller.py
+tests/        unit/ and integration/
+ui/           Streamlit app
 ```
 
 ---
 
 ## Conventions
 
-### Agents
-
-- **One function per agent**, synchronous, taking `(message, state)` and returning
-  `(result, message)` to match the LangGraph node signature.
-- Every agent **never throws** on LLM failure — return a safe default so the workflow
-  always completes (see the safe defaults table in [docs/agents.md](agents.md)).
-- Use `chat_with_fallback()` (not `llm.invoke()`) for all model calls so provider
-  failover is automatic.
-
-### API
-
-- Routers live in `api/routers/`, one module per resource, all mounted with an
-  `/api/v1` prefix in `api/main.py`.
-- Background work (the agent workflow) runs in a **thread pool**, never on the asyncio
-  loop — agents do blocking I/O.
-
-### Python style
-
-- Formatting & linting: **ruff** (`make lint`, `make fmt`).
-- Type hints on all public functions and Pydantic models.
-- Docstrings on every module, class, and public function (numpy/google style).
-- No commented-out dead code; no `print()` — use `logger`.
+- **Graph nodes** are synchronous functions `(state) -> dict` returning only the keys
+  they change. A failed step logs an `error` entry, which blocks auto-reply.
+- **Model calls** go through `agents.llm.structured()` or `call_tools()`, which handle
+  model fallback. Do not call a client directly.
+- **Rules** belong in `agents/policy.py` and `config/policies.yaml`, not in prompts.
+- API routers live in `api/routers/`; blocking work runs off the event loop.
 
 ---
 
-## Prompt Development
+## Prompts
 
-Prompts live in `agents/prompts/` and are loaded by the agents. When changing a prompt:
+Prompts are in `agents/prompts/system_prompts.py`; the output schemas are the Pydantic
+models in `agents/models.py`. After changing either, run:
 
-1. Update the prompt file.
-2. Check the downstream parsing in the agent — results are parsed as JSON with a
-   defensive extractor; keep the output schema identical.
-3. Run the eval suite before merging:
-   ```bash
-   pytest tests/eval/ -v     # needs real LLM keys
-   ```
+```bash
+python scripts/evaluate.py   # live LLM calls
+```
 
 ---
 
@@ -108,10 +85,10 @@ Prompts live in `agents/prompts/` and are loaded by the agents. When changing a 
 make test                    # pytest tests/unit/ -v
 
 # Integration tests — require a running API on localhost:8080
-make test-integration        # TEST_API_BASE=http://localhost:8080 pytest tests/integration/ -v
+make test-integration        # TEST_API_BASE=http://localhost:8080/api/v1 pytest tests/integration/ -v
 
-# Evaluation tests — require real LLM keys (DeepEval; costs money)
-make test-eval               # pytest tests/eval/ -v
+# Evaluation — requires real LLM keys
+make eval                    # python scripts/evaluate.py
 
 # Coverage report
 pytest tests/unit/ --cov=agents --cov=api --cov=db --cov-report=term-missing
@@ -120,9 +97,8 @@ pytest tests/unit/ --cov=agents --cov=api --cov=db --cov-report=term-missing
 ### Writing tests
 
 - **Unit tests** must not touch LLMs, Redis, ChromaDB, or the network. Mock
-  `chat_with_fallback` and the vector store.
-- Fixtures and test doubles live in `tests/unit/`. Pytest markers are registered in
-  `pytest.ini` (`[pytest] markers = ...`).
+  `agents.llm.call_tools` and the vector store.
+- Shared test doubles are in `tests/conftest.py`.
 - Integration tests are gated behind the `TEST_API_BASE` env var so they never run
   accidentally in CI without an environment.
 
@@ -135,9 +111,8 @@ pre-commit install             # installs git hooks (ruff check/format)
 pre-commit run --all-files     # run once against everything
 ```
 
-CI should run: `ruff check .` → `pytest tests/unit/ -v` → `docker compose config`.
-Add your own pipeline in your Git host (GitHub Actions / GitLab CI) — the repo is
-tool-agnostic by design.
+GitHub Actions (`.github/workflows/ci.yml`) runs the unit tests on pushes to `main` and
+on pull requests.
 
 ---
 
@@ -147,7 +122,6 @@ tool-agnostic by design.
 | ----------------------------- | --------------------------------------- |
 | Rebuild & restart everything  | `make up`                               |
 | Restart just the API          | `make restart-api`                      |
-| Seed the knowledge base       | `make seed`                             |
 | Run the Gmail poller once     | `docker compose --profile gmail up -d`  |
 | Lint                          | `make lint`                             |
 | Auto-format                   | `make fmt`                              |
@@ -162,8 +136,9 @@ tool-agnostic by design.
 Docker image (`make up`) or a 3.11 venv where `requirements.txt` installs cleanly.
 
 **Agents always return `human_review`** — the LLM keys are placeholders or the KB is
-unreachable. Check logs for `llm_fallback` / `chroma_unavailable`, then set a real
-`GEMINI_API_KEY` / `GROQ_API_KEY` and `make restart-api`.
+unreachable. Check logs for `llm_call_failed` / `retrieval_failed`, confirm the model names in `.env`
+still exist, then set a real
+`GROQ_API_KEY` and `make restart-api`.
 
 **`/health/ready` returns 503** — ChromaDB or Redis isn't up; start with `make infra`
 and re-check.

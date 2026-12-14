@@ -1,5 +1,6 @@
-# Company Support Policies Configuration
-# Edit this file to customise behaviour without touching code.
+# Company Support Policies
+# Read by agents/policy.py. Edit and restart the API; no code changes needed.
+# SLA hours are set by the COMPANY_SLA_HOURS_* environment variables.
 
 refund_policy:
   full_refund_days: 30
@@ -7,17 +8,6 @@ refund_policy:
   partial_refund_percentage: 50
   vip_full_refund_days: 60
   vip_partial_refund_days: 120
-  auto_approve_max_amount: 100   # Auto-approve refunds under this amount
-  description: |
-    Full refunds within 30 days, partial (50%) within 90 days.
-    VIP customers receive extended windows (60/120 days).
-
-sla_policy:
-  critical_hours: 1
-  high_hours: 4
-  medium_hours: 24
-  low_hours: 72
-  description: Response time SLA per priority level.
 
 escalation_policy:
   always_escalate:
@@ -26,35 +16,16 @@ escalation_policy:
     - media_inquiry
     - payment_fraud
     - data_breach
-  assign_to_engineering:
-    - confirmed_bug
-    - api_outage
-    - data_corruption
-  assign_to_billing:
-    - refund_over_500
-    - subscription_dispute
-    - chargeback
 
 auto_resolution_policy:
   allowed_categories:
     - general
-    - technical   # Only for FAQ-answerable questions
+    - technical
   allowed_priorities:
     - low
     - medium
-  min_knowledge_confidence: 0.70
+  min_knowledge_confidence: 0.70   # reranker score of the best cited passage
   forbidden_actions:
     - account_deletion
     - security_reset
-    - large_refund    # > auto_approve_max_amount
-
-communication_policy:
-  prohibited_phrases:
-    - "I am an AI"
-    - "language model"
-    - "ChromaDB"
-    - "LangChain"
-    - "our agents"
-    - "dispatch"
-  required_sign_off: "Best regards,\nThe Support Team"
-  max_response_length: 800
+    - large_refund    # any refund request counts, since the amount is unverified

@@ -6,7 +6,7 @@ from functools import lru_cache
 from typing import Literal
 
 import structlog
-from pydantic import Field, model_validator
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 log = structlog.get_logger(__name__)
@@ -23,10 +23,14 @@ class Settings(BaseSettings):
     # ── LLM ──
     gemini_api_key: str = ""
     groq_api_key: str = ""
-    llm_provider: Literal["gemini", "groq"] = "gemini"
-    gemini_model: str = "gemini-1.5-flash"
-    groq_model: str = "llama-3.1-8b-instant"
+    llm_provider: Literal["gemini", "groq"] = "groq"
+    gemini_model: str = "gemini-2.5-flash"
+    groq_model: str = "openai/gpt-oss-20b"
+    groq_fallback_model: str = "openai/gpt-oss-120b"
     llm_fallback_provider: Literal["gemini", "groq"] = "groq"
+
+    # ── Retrieval ──
+    rerank_enabled: bool = True
 
     # ── Embeddings ──
     embedding_model: str = "all-MiniLM-L6-v2"
@@ -45,9 +49,6 @@ class Settings(BaseSettings):
     redis_ttl_seconds: int = 3600
 
     # ── API ──
-    api_host: str = "0.0.0.0"
-    api_port: int = 8080
-    api_secret_key: str = Field(default="dev-secret-change-in-prod")
     allowed_origins: str = "http://localhost:8501"
 
     # ── Langfuse ──
@@ -63,13 +64,9 @@ class Settings(BaseSettings):
 
     # ── Slack ──
     slack_bot_token: str = ""
-    slack_signing_secret: str = ""
-    slack_support_channel: str = "#support"
 
     # ── Human Approval ──
-    human_approval_email: str = ""
     human_approval_slack_channel: str = "#support-escalations"
-    auto_approve_delay_seconds: int = 0
 
     # ── Business Config ──
     company_name: str = "Acme Corp"

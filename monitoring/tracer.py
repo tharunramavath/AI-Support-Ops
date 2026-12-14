@@ -9,8 +9,8 @@ langchain 1.x), so we instrument via the low-level v2 API instead:
                 └──> LLM generation (model, tokens, cost)
 
 The trace object is threaded to every workflow node through the graph state
-dict (``__langfuse_trace``) so that the specialist agents running in the
-``ThreadPoolExecutor`` workers still attach their spans to the right trace.
+dict (``langfuse_trace_client``) so that every node attaches its spans to the
+right trace.
 The active agent span is kept in a per-thread contextvar only, since each
 agent both opens and closes its span within a single thread.
 Everything degrades gracefully when Langfuse is not configured.
@@ -22,7 +22,6 @@ from contextvars import ContextVar, Token
 from typing import Any, Optional
 
 import structlog
-from langchain_core.messages import BaseMessage
 
 from config.settings import get_settings
 

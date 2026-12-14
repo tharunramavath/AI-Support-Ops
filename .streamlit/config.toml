@@ -1,0 +1,22 @@
+# Cream and red theme for the Operations Center UI.
+[theme]
+base = "light"
+primaryColor = "#B3261E"
+backgroundColor = "#FBF5E9"
+secondaryBackgroundColor = "#F3E6D0"
+textColor = "#3A1A17"
+borderColor = "#DDC3A5"
+showWidgetBorder = true
+
+[theme.sidebar]
+backgroundColor = "#8E1F18"
+secondaryBackgroundColor = "#A62B22"
+textColor = "#FBF5E9"
+primaryColor = "#F3D9B1"
+borderColor = "#C9766A"
+# Keep the "CRITICAL" alert readable on the red sidebar.
+redBackgroundColor = "#FBF5E9"
+redTextColor = "#8E1F18"
+
+[browser]
+gatherUsageStats = false

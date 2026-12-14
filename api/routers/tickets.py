@@ -1,6 +1,7 @@
 """
 Tickets API Router
 POST /tickets           — Submit a new support ticket
+POST /tickets/{id}/messages — Customer follow-up on a ticket
 GET  /tickets           — List tickets (with filters)
 GET  /tickets/{id}      — Get ticket details
 GET  /tickets/{id}/status — Poll status (UI uses this)
@@ -13,11 +14,12 @@ from typing import Optional
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.graph import run_support_workflow
 from agents.models import (
+    FollowUpMessage,
     InboundTicket,
     TicketResponse,
     TicketStatus,
@@ -30,7 +32,7 @@ from db.cache import (
     is_duplicate_ticket,
     register_ticket_hash,
 )
-from db.database import Customer, Ticket, get_db
+from db.database import Customer, Ticket, TicketMessage, get_db
 from monitoring.tracer import record_decision_score, start_trace
 
 log = structlog.get_logger(__name__)
@@ -59,7 +61,7 @@ async def _run_workflow_background(
                 customer_email=state_dict["customer_email"],
                 customer_name=state_dict.get("customer_name", ""),
                 channel=state_dict.get("channel", "api"),
-                attachments=state_dict.get("attachments", []),
+                history=state_dict.get("history", []),
                 ticket_id=ticket_id,
                 trace=trace,
             ),
@@ -77,9 +79,6 @@ async def _run_workflow_background(
                 processing_time_ms=final_state.get("processing_time_ms", 0),
                 human_approved=final_state.get("human_approved"),
             )
-
-        # Cache the result
-        await cache_ticket_state(ticket_id, final_state)
 
         # Persist to DB
         factory = get_session_factory()
@@ -105,6 +104,11 @@ async def _run_workflow_background(
                 ticket_row.error = final_state.get("error")
                 await session.commit()
 
+        # Internal working data is not part of the public ticket state.
+        for key in ("passages", "tool_outputs", "draft"):
+            final_state.pop(key, None)
+        await cache_ticket_state(ticket_id, final_state)
+
         # Trigger Slack approval notification if configured
         try:
             response_r = final_state.get("response_result") or {}
@@ -115,7 +119,8 @@ async def _run_workflow_background(
             if action == "escalate":
                 # Escalation has a dedicated Slack alert; no delivery to customer.
                 from agents.tools.slack_tool import send_escalation_alert
-                send_escalation_alert(
+                await asyncio.to_thread(
+                    send_escalation_alert,
                     ticket_id=ticket_id,
                     customer_email=state_dict["customer_email"],
                     category=final_state.get("category", "unknown"),
@@ -123,8 +128,11 @@ async def _run_workflow_background(
                     reason=decision_r.get("reasoning", ""),
                     assigned_team=decision_r.get("assigned_team", "support"),
                     draft_response=response_r.get("body", ""),
+                    approval_url=f"http://localhost:8501/?ticket={ticket_id}",
                 )
-            elif action == "auto_reply":
+            elif action == "auto_reply" and not response_r.get(
+                "requires_human_approval", True
+            ):
                 # Auto-reply needs no human approval — deliver it immediately and
                 # record the outcome so final_sent/status reflect reality.
                 await _deliver_auto_reply(
@@ -135,7 +143,8 @@ async def _run_workflow_background(
                 )
             elif response_r.get("requires_human_approval"):
                 from agents.tools.slack_tool import send_approval_request
-                send_approval_request(
+                await asyncio.to_thread(
+                    send_approval_request,
                     ticket_id=ticket_id,
                     customer_email=state_dict["customer_email"],
                     priority=priority_r.get("priority", "medium"),
@@ -192,7 +201,8 @@ async def _deliver_auto_reply(
     sent = False
 
     if channel == "gmail":
-        sent = gmail_send(
+        sent = await asyncio.to_thread(
+            gmail_send,
             to_email=state_dict["customer_email"],
             subject=subject,
             body=body,
@@ -227,6 +237,7 @@ async def _deliver_auto_reply(
             if ticket_row:
                 ticket_row.final_sent = sent
                 ticket_row.status = final_state["status"]
+                session.add(TicketMessage(ticket_id=ticket_id, role="agent", content=body))
                 ticket_row.agent_logs = final_state.get("agent_logs")
                 await session.commit()
     except Exception as exc:
@@ -305,7 +316,6 @@ async def submit_ticket(
         "customer_email": payload.customer_email,
         "customer_name": payload.customer_name,
         "channel": payload.channel.value,
-        "attachments": payload.attachments,
     }
     background_tasks.add_task(
         _run_workflow_background, ticket_id, state_dict, trace
@@ -313,6 +323,72 @@ async def submit_ticket(
 
     log.info("ticket_submitted", ticket_id=ticket_id, email=payload.customer_email)
     return TicketResponse(ticket_id=ticket_id, status=TicketStatus.PENDING)
+
+
+@router.post("/{ticket_id}/messages", response_model=TicketResponse, status_code=202)
+async def add_message(
+    ticket_id: str,
+    payload: FollowUpMessage,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    """A customer follow-up. The agents see the conversation so far."""
+    result = await db.execute(select(Ticket).where(Ticket.ticket_id == ticket_id))
+    ticket = result.scalar_one_or_none()
+    if not ticket:
+        raise HTTPException(404, detail=f"Ticket {ticket_id} not found")
+    allowed, count = await check_rate_limit(ticket.customer_email)
+    if not allowed:
+        raise HTTPException(429, detail=f"Rate limit exceeded ({count} tickets/hour)")
+
+    # Claim the ticket in one statement so two follow-ups cannot run at once.
+    claimed = await db.execute(
+        update(Ticket)
+        .where(Ticket.ticket_id == ticket_id, Ticket.status.not_in(["pending", "in_progress"]))
+        .values(status="pending", human_approved=None, final_sent=False, sent_at=None)
+    )
+    if claimed.rowcount != 1:
+        raise HTTPException(409, detail="The previous message is still being processed")
+
+    rows = await db.execute(
+        select(TicketMessage)
+        .where(TicketMessage.ticket_id == ticket_id)
+        .order_by(TicketMessage.id)
+    )
+    history = [{"role": "customer", "content": ticket.raw_message}] + [
+        {"role": m.role, "content": m.content} for m in rows.scalars()
+    ]
+    db.add(TicketMessage(ticket_id=ticket_id, role="customer", content=payload.message))
+    await db.commit()
+    await cache_ticket_state(ticket_id, {"ticket_id": ticket_id, "status": "pending"})
+
+    state_dict = {
+        "raw_message": payload.message,
+        "history": history,
+        "customer_email": ticket.customer_email,
+        "customer_name": ticket.customer_name,
+        "channel": ticket.channel,
+    }
+    trace = start_trace(ticket_id, ticket.customer_email, ticket.channel)
+    background_tasks.add_task(_run_workflow_background, ticket_id, state_dict, trace)
+    return TicketResponse(ticket_id=ticket_id, status=TicketStatus.PENDING)
+
+
+@router.get("/{ticket_id}/messages")
+async def list_messages(ticket_id: str, db: AsyncSession = Depends(get_db)):
+    """The conversation on a ticket, oldest first."""
+    result = await db.execute(select(Ticket).where(Ticket.ticket_id == ticket_id))
+    ticket = result.scalar_one_or_none()
+    if not ticket:
+        raise HTTPException(404, detail=f"Ticket {ticket_id} not found")
+    rows = await db.execute(
+        select(TicketMessage)
+        .where(TicketMessage.ticket_id == ticket_id)
+        .order_by(TicketMessage.id)
+    )
+    return [{"role": "customer", "content": ticket.raw_message}] + [
+        {"role": m.role, "content": m.content} for m in rows.scalars()
+    ]
 
 
 @router.get("/{ticket_id}/status")

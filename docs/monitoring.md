@@ -21,29 +21,28 @@ Set `LOG_FORMAT=json` in production so logs can be shipped to a collector (Cloud
 Loki, ELK) and queried:
 
 ```bash
-{"event": "workflow_complete", "ticket_id": "TKT-9f2c3e", "action": "human_review",
- "priority": "high", "category": "refund", "duration_ms": 3421}
+{"event": "workflow_complete", "ticket_id": "TKT-1A2B3C4D",
+ "status": "waiting_approval", "elapsed_ms": 2031}
 ```
 
 ### Key events logged
 
 | Event | Where | What to watch for |
-| ----- | ----- | ----------------- |
-| `ticket_received` | `tickets.py` | inbound volume per channel |
-| `workflow_complete` | `tickets.py` | action distribution, p95 duration |
-| `agent_completed` / `agent_failed` | `graph.py` | per-agent failures → the degradation path |
-| `llm_fallback` | `llm_factory.py` | rate-limit/errors on primary provider |
-| `redis_unavailable` | `db/cache.py` | fail-open warnings |
-| `chroma_unavailable` | `knowledge_agent.py` | vector store degraded → more human_review |
-| `approval_*` | `approvals.py` | approver decisions, edit rates |
-| `gmail_*` | `tools/gmail_client.py` | poller sync results |
+| --- | --- | --- |
+| `ticket_submitted` | `api/routers/tickets.py` | inbound volume |
+| `workflow_complete` | `agents/graph.py` | final status and `elapsed_ms` |
+| `llm_call_ok` | `agents/llm.py` | model, latency, tokens |
+| `llm_call_failed` | `agents/llm.py` | rate limits and errors; the next model is tried |
+| `triage_failed`, `resolution_failed`, `grounding_check_failed` | `agents/nodes.py` | the ticket goes to human review |
+| `retrieval_failed`, `rerank_failed` | `agents/nodes.py`, `retrieval/search.py` | no auto-reply without good retrieval |
+| `cache_write_failed`, `cache_read_failed` | `db/cache.py` | Redis is down; the API carries on |
+| `ticket_approved`, `ticket_rejected` | `api/routers/approvals.py` | approver decisions |
 
 ### Alerting ideas
 
-- `agent_failed` count spikes → prompts or provider are unhealthy.
-- `llm_fallback` rate > 5% → primary provider quota / latency problem.
-- `human_review` share > 50% → KB coverage gap or policies too strict.
-- `workflow_complete` p95 > 15s → LLM latency, upstream timeouts.
+- `llm_call_failed` above 5% of calls: quota or provider problem.
+- `human_review` share above 50%: knowledge base gap or policies too strict.
+- `workflow_complete` p95 above 5s: rate limiting or slow provider.
 
 ---
 
@@ -58,8 +57,7 @@ decision.
 - When unset, the tracer **auto-disables** and the system runs identically with zero
   overhead. No code changes required to toggle it.
 
-`monitoring/tracer.py` exposes a `get_trace_context()` helper that agents can use to
-annotate traces with ticket IDs and agent names.
+Each workflow step is a span, with the model calls nested inside it.
 
 ---
 
@@ -68,7 +66,7 @@ annotate traces with ticket IDs and agent names.
 | Endpoint | Purpose | Behaviour |
 | -------- | ------- | --------- |
 | `GET /health`        | Liveness  | Always `200` while the process is up |
-| `GET /health/ready`  | Readiness | `200` only when ChromaDB + Redis are reachable; `503` otherwise with `{"checks": {...}}` |
+| `GET /health/ready`  | Readiness | `200` only when ChromaDB + Redis are reachable; `503` otherwise with `{"status": "not_ready", "dependencies": [...]}` |
 
 Docker Compose uses `/health/ready` as the API's healthcheck, so a degraded dependency
 prevents load balancers from routing traffic to it. **Note**: the readiness gate only
@@ -79,18 +77,13 @@ since the system degrades gracefully when the LLM is down.
 
 ## UI Observability
 
-The Streamlit operations center shows, per ticket:
-
-- Live status while the workflow runs (polls `/status`)
-- The generated draft with the decision agent's **reasoning**
-- The **evidence** tab listing KB chunks retrieved for the answer
-- `agent_logs` for debugging any step
+The Streamlit UI shows the draft, the decision reasoning, each citation with its
+verification result, and the step-by-step `agent_logs`.
 
 ---
 
 ## Cost Monitoring
 
-- LLM token usage is visible per trace in Langfuse.
-- Set spend alerts on the provider consoles (Gemini quota + Groq usage).
-- The Decision Agent minimises cost by keeping knowledge answers grounded and
-  skipping the Response Agent entirely for `human_review` tickets.
+- Each `llm_call_ok` line carries its token count; Langfuse shows it per ticket.
+- A ticket uses at most: triage, rerank, up to 3 resolution calls and a grounding check.
+- Escalated tickets use only the triage call.

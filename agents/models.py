@@ -1,21 +1,14 @@
-"""
-Shared Pydantic models and TypedDicts for the LangGraph agent state.
-Every agent reads from and writes to SupportState.
-"""
+"""Enums, the shared LangGraph state and API schemas."""
 from __future__ import annotations
 
 import uuid
 from datetime import datetime
 from enum import Enum
-from typing import Any, Optional
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 from typing_extensions import TypedDict
 
-
-# ─────────────────────────────────────────────
-# Enumerations
-# ─────────────────────────────────────────────
 
 class TicketCategory(str, Enum):
     BILLING = "billing"
@@ -32,13 +25,6 @@ class TicketPriority(str, Enum):
     MEDIUM = "medium"
     HIGH = "high"
     CRITICAL = "critical"
-
-
-class Sentiment(str, Enum):
-    POSITIVE = "positive"
-    NEUTRAL = "neutral"
-    NEGATIVE = "negative"
-    ANGRY = "angry"
 
 
 class DecisionAction(str, Enum):
@@ -69,141 +55,111 @@ class ChannelSource(str, Enum):
     API = "api"
 
 
-# ─────────────────────────────────────────────
-# Sub-models (agent outputs)
-# ─────────────────────────────────────────────
+# ─── LLM tool schemas ────────────────────────────────────────────────────────
 
-class IntentResult(BaseModel):
-    intent: str
-    sentiment: Sentiment
-    required_action: str
-    confidence: float = Field(ge=0.0, le=1.0)
-    key_entities: list[str] = Field(default_factory=list)
-    is_urgent_language: bool = False
+RiskFlag = Literal[
+    "security_incident", "data_breach", "payment_fraud", "legal_threat",
+    "media_inquiry", "api_outage", "data_corruption", "confirmed_bug",
+]
+RequestedAction = Literal["account_deletion", "security_reset", "refund"]
 
 
-class KnowledgeResult(BaseModel):
-    relevant_docs: list[dict[str, Any]] = Field(default_factory=list)
-    answer_found: bool = False
-    answer_summary: str = ""
-    sources: list[str] = Field(default_factory=list)
-    confidence: float = Field(ge=0.0, le=1.0, default=0.0)
+class Triage(BaseModel):
+    """Record the classification of a support message."""
+
+    category: Literal["billing", "technical", "refund", "sales", "complaint", "general"]
+    priority: Literal["low", "medium", "high", "critical"]
+    sentiment: Literal["positive", "neutral", "negative", "angry"]
+    intent: str = Field(description="What the customer wants, in one sentence")
+    risk_flags: list[RiskFlag] = Field(default_factory=list)
+    requested_actions: list[RequestedAction] = Field(default_factory=list)
+    search_query: str = Field(description="Standalone documentation search query")
 
 
-class PriorityResult(BaseModel):
-    priority: TicketPriority
-    score: int = Field(ge=0, le=100)
-    reasons: list[str] = Field(default_factory=list)
-    sla_hours: int
+class Citation(BaseModel):
+    passage_id: str
+    quote: str = Field(description="Text copied exactly from that passage")
 
 
-class PolicyResult(BaseModel):
-    applicable_policies: list[str] = Field(default_factory=list)
-    policy_summary: str = ""
-    constraints: list[str] = Field(default_factory=list)
-    can_auto_resolve: bool = False
-    escalation_required: bool = False
+class submit_reply(BaseModel):
+    """Submit the final reply to the customer."""
+
+    reply: str
+    answer_found: bool = Field(description="The documentation answered the question")
+    citations: list[Citation] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
 
 
-class CustomerHistoryResult(BaseModel):
-    customer_id: Optional[str] = None
-    is_vip: bool = False
-    total_tickets: int = 0
-    open_tickets: int = 0
-    previous_issues: list[str] = Field(default_factory=list)
-    subscription_tier: Optional[str] = None
-    account_health: str = "unknown"
-    lifetime_value: Optional[float] = None
+class GroundingCheck(BaseModel):
+    """Judge whether a drafted reply is safe to send without a person reading it."""
+
+    passages_answer_question: bool = Field(
+        description="The passages contain the specific thing the customer asked for"
+    )
+    all_claims_supported: bool = Field(
+        description="Every statement about the product or policy is stated in the passages"
+    )
 
 
-class DecisionResult(BaseModel):
-    action: DecisionAction
-    reasoning: str
-    confidence: float = Field(ge=0.0, le=1.0)
-    assigned_team: Optional[str] = None
-    follow_up_questions: list[str] = Field(default_factory=list)
-
-
-class ResponseResult(BaseModel):
-    subject: str = ""
-    body: str
-    channel: ChannelSource
-    tone: str = "professional"
-    requires_human_approval: bool = True
-    draft_version: int = 1
-
-
-# ─────────────────────────────────────────────
-# Main LangGraph State
-# ─────────────────────────────────────────────
+# ─── Graph state ─────────────────────────────────────────────────────────────
 
 class SupportState(TypedDict, total=False):
-    # Input
     ticket_id: str
-    raw_message: str
+    raw_message: str  # the latest customer message
+    history: list[dict]  # earlier turns: {"role": "customer"|"agent", "content": str}
     customer_email: str
     customer_name: str
     channel: str
-    received_at: str
-    attachments: list[str]
 
-    # Dispatcher output
     category: str
-
-    # Agent outputs
-    intent_result: dict
-    knowledge_result: dict
-    priority_result: dict
-    policy_result: dict
+    triage: dict
     customer_history_result: dict
+    intent_result: dict
+    priority_result: dict
+    knowledge_result: dict
+    policy_result: dict
     decision_result: dict
     response_result: dict
 
-    # Workflow control
+    passages: list[dict]
+    tool_outputs: list[str]
+    draft: dict
+
     status: str
-    error: Optional[str]
+    error: str | None
     agent_logs: list[dict]
-    human_approved: Optional[bool]
-    approval_notes: str
-    final_sent: bool
     processing_time_ms: int
-    langfuse_trace_id: Optional[str]
-
-    # Internal: the Langfuse trace client threaded through the graph so every
-    # node (including ThreadPoolExecutor workers) attaches spans to the right
-    # trace. Declared in the schema so LangGraph doesn't strip it; realistic
-    # JSON serialisation of states strips it before storage (see graph.py).
-    langfuse_trace_client: Optional[Any]
+    langfuse_trace_client: object | None
 
 
-# ─────────────────────────────────────────────
-# API-level schemas
-# ─────────────────────────────────────────────
+# ─── API schemas ─────────────────────────────────────────────────────────────
 
 class InboundTicket(BaseModel):
     raw_message: str = Field(..., min_length=1, max_length=50_000)
     customer_email: str
     customer_name: str = ""
     channel: ChannelSource = ChannelSource.API
-    attachments: list[str] = Field(default_factory=list)
 
     @field_validator("customer_email")
     @classmethod
     def _validate_email(cls, v: str) -> str:
-        """Basic sanity check on the customer email address."""
         v = v.strip().lower()
         if "@" not in v or "." not in v.split("@")[-1] or len(v) < 6:
             raise ValueError(f"Invalid email address: {v!r}")
         return v
 
 
+class FollowUpMessage(BaseModel):
+    message: str = Field(..., min_length=1, max_length=50_000)
+
+
 class TicketResponse(BaseModel):
     ticket_id: str
     status: TicketStatus
-    category: Optional[TicketCategory] = None
-    priority: Optional[TicketPriority] = None
-    action: Optional[DecisionAction] = None
-    draft_response: Optional[str] = None
+    category: TicketCategory | None = None
+    priority: TicketPriority | None = None
+    action: DecisionAction | None = None
+    draft_response: str | None = None
     requires_approval: bool = True
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
@@ -212,7 +168,7 @@ class ApprovalRequest(BaseModel):
     ticket_id: str
     approved: bool
     notes: str = ""
-    modified_response: Optional[str] = None
+    modified_response: str | None = None
 
 
 class KnowledgeDocumentIn(BaseModel):

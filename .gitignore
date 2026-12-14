@@ -29,7 +29,6 @@ data/
 *.db
 *.sqlite3
 chroma/
-.deepeval/
 
 # ─── IDE / OS ──────────────────────────────────────────────────────────────
 .idea/
@@ -42,5 +41,12 @@ Thumbs.db
 # ─── Docker ────────────────────────────────────────────────────────────────
 docker-compose.override.yml
 
-# ─── Local tutorial build ──────────────────────────────────────────────────
+# ─── Local study guides ─────────────────────────────────────────────────────
 tutorial.html
+learning-guide.html
+
+# ─── Local editor/assistant config ──────────────────────────────────────────
+.claude/
+
+# Streamlit secrets (API key)
+.streamlit/secrets.toml

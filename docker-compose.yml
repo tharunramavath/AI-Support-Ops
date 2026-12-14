@@ -5,9 +5,8 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      - chroma_data:/chroma/.chroma/index
+      - chroma_data:/data   # where ChromaDB 1.x images keep their data
     environment:
-      - IS_PERSISTENT=TRUE
       - ANONYMIZED_TELEMETRY=FALSE
     healthcheck:
       test: ["CMD-SHELL", "timeout 5 bash -c 'exec 3<>/dev/tcp/localhost/8000'"]
@@ -45,8 +44,6 @@ services:
       - CHROMA_PORT=8000
       - REDIS_URL=redis://redis:6379/0
       - DATABASE_URL=sqlite+aiosqlite:///./data/support_ops.db
-      - API_HOST=0.0.0.0
-      - API_PORT=8080
     volumes:
       - ./data:/app/data
       - ./config:/app/config
@@ -87,6 +84,7 @@ services:
     env_file:
       - .env
     environment:
+      - INTERNAL_API_BASE=http://api:8080/api/v1
       - CHROMA_HOST=chromadb
       - REDIS_URL=redis://redis:6379/0
       - DATABASE_URL=sqlite+aiosqlite:///./data/support_ops.db

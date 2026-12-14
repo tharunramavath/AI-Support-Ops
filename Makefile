@@ -42,7 +42,7 @@ venv: ## Create a Python virtualenv
 	python -m venv .venv
 
 install: ## Install Python dependencies into .venv
-	.venv/bin/pip install -r requirements.txt
+	.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
 
 infra: ## Start only ChromaDB + Redis via Docker
 	docker compose up chromadb redis -d
@@ -53,9 +53,6 @@ dev-api: ## Run the FastAPI app locally (requires .venv + infra)
 dev-ui: ## Run the Streamlit UI locally (requires .venv + running API)
 	.venv/bin/streamlit run ui/app.py
 
-seed: ## Seed the knowledge base via the running API
-	.venv/bin/python scripts/seed_knowledge.py
-
 # ── Quality gates ────────────────────────────────────────────────────────────
 
 test: ## Run the unit test suite (no LLM / network needed)
@@ -65,10 +62,10 @@ test-all: ## Run all tests that can run without a server / keys
 	.venv/bin/pytest tests/unit/ -v
 
 test-integration: ## Run integration tests (requires running API on localhost:8080)
-	TEST_API_BASE=$${TEST_API_BASE:-http://localhost:8080} .venv/bin/pytest tests/integration/ -v
+	TEST_API_BASE=$${TEST_API_BASE:-http://localhost:8080/api/v1} .venv/bin/pytest tests/integration/ -v
 
-test-eval: ## Run eval tests (requires real LLM API keys; incurs API cost)
-	.venv/bin/pytest tests/eval/ -v
+eval: ## Run the evaluation (requires real LLM API keys; uses API quota)
+	.venv/bin/python scripts/evaluate.py
 
 lint: ## Run ruff linter + formatter check (if installed)
 	@ruff check . || echo "→ pip install ruff to enable linting"
